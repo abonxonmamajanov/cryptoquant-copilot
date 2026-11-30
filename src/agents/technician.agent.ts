@@ -1,13 +1,17 @@
-import { fetchMexcKlines } from "../services/mexcClient.service";
-import { ScoutCandidate } from "./scout.agent";
+import { fetchMexcKlines, MexcKline } from "../services/mexcClient.service";
+import { getCachedScoutKlines15m, ScoutCandidate } from "./scout.agent";
 
 export type TradeMode = "INTRADAY" | "SWING";
 export type SignalDirection = "LONG" | "SHORT" | "SKIP";
+export type SetupType = "PULLBACK_RECLAIM" | "RALLY_REJECTION" | "CLEAN_BREAKOUT" | "NONE";
 
 export interface TechnicalAnalysisResult {
   symbol: string;
   direction: SignalDirection;
   tradeMode?: TradeMode;
+  setupType?: SetupType;
+  isCleanBreakout?: boolean;
+  candleBodyAtrRatio?: number;
   entryPrice: number;
   stopLossPrice: number;
   takeProfitPrice: number;
@@ -271,7 +275,12 @@ export function recomputeLevelsForMode(
 
     const riskRewardRatio = Number(((roundedEntry - takeProfitPrice) / riskPerUnit).toFixed(2));
     const adxTag = typeof tech.adx14 === "number" ? `, ADX=${tech.adx14}` : "";
-    const summary = `${mode} SHORT (1x) EMA9<21<50${tech.isRallyRejection ? " (Rally-Rejection)" : ""}${tpSnappedToBidWall ? " [Bid-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, R:R=1:${riskRewardRatio}`;
+    const setupTag = tech.isRallyRejection
+      ? " (Rally-Rejection)"
+      : tech.isCleanBreakout
+        ? " (Clean Breakdown)"
+        : "";
+    const summary = `${mode} SHORT (1x) EMA9<21<50${setupTag}${tpSnappedToBidWall ? " [Bid-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, R:R=1:${riskRewardRatio}`;
 
     return {
       ...tech,
@@ -375,9 +384,14 @@ export function recomputeLevelsForMode(
 
   const riskRewardRatio = Number(((takeProfitPrice - roundedEntry) / riskPerUnit).toFixed(2));
   const adxTag = typeof tech.adx14 === "number" ? `, ADX=${tech.adx14}` : "";
+  const longSetupTag = tech.isPullbackReclaim
+    ? " (Pullback-Reclaim)"
+    : tech.isCleanBreakout
+      ? " (Clean Breakout)"
+      : "";
   const summary =
     tech.direction === "LONG"
-      ? `${mode} EMA9>21>50${tech.isPullbackReclaim ? " (Pullback-Reclaim)" : ""}${tpSnappedToAskWall ? " [Ask-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, R:R=1:${riskRewardRatio}`
+      ? `${mode} EMA9>21>50${longSetupTag}${tpSnappedToAskWall ? " [Ask-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, R:R=1:${riskRewardRatio}`
       : tech.summary;
 
   return {
@@ -398,10 +412,15 @@ export function recomputeLevelsForMode(
 
 export async function runTechnicianAgent(
   candidate: ScoutCandidate,
-  modeHint?: TradeMode
+  modeHint?: TradeMode,
+  preloadedKlines?: MexcKline[]
 ): Promise<TechnicalAnalysisResult> {
   const started = Date.now();
-  const klines = await fetchMexcKlines(candidate.symbol, "15m", 80);
+  const cached = preloadedKlines ?? getCachedScoutKlines15m(candidate.symbol);
+  const klines =
+    cached && cached.length >= 60
+      ? cached
+      : await fetchMexcKlines(candidate.symbol, "15m", 80);
   const closed = klines.length > 2 ? klines.slice(0, klines.length - 1) : klines;
   const closes = closed.map((k) => k.close);
 
@@ -489,33 +508,91 @@ export async function runTechnicianAgent(
     stretchBelowEma21Pct >= 0 &&
     stretchBelowEma21Pct <= 2.2;
 
-  // Strict LONG vs SHORT (1x) qualification
-  const isBullishTrend =
+  // Stage 8.0 Clean Breakout / Breakdown check (18 closed candles high/low breakout + >=0.6 ATR body + >=1.5x vol)
+  const prev18 = closed.slice(Math.max(0, closed.length - 19), Math.max(0, closed.length - 1));
+  const resistance18 =
+    prev18.length > 0 ? Math.max(...prev18.map((k) => k.high)) : resistanceLevel;
+  const support18 =
+    prev18.length > 0 ? Math.min(...prev18.map((k) => k.low)) : supportLevel;
+  const candleBody = lastBar ? Math.abs(lastBar.close - lastBar.open) : 0;
+  const candleBodyAtrRatio = atr14 > 0 ? Number((candleBody / atr14).toFixed(2)) : 0;
+  const emaSepPct = ema50 > 0 ? Math.abs(ema21 - ema50) / ema50 : 0;
+
+  const isCleanLongBreakout =
     ema9 > ema21 &&
     ema21 > ema50 &&
     ema21Rising &&
-    entryPrice >= ema9 * 0.998 &&
-    rsi14 >= 42 &&
-    rsi14 <= 60 &&
+    emaSepPct >= 0.0005 &&
+    Boolean(lastBar && lastBar.close > resistance18 && lastBar.close > lastBar.open) &&
+    candleBodyAtrRatio >= 0.6 &&
+    candidate.volumeSpikeRatio15m >= 1.5 &&
+    rsi14 >= 52 &&
+    rsi14 <= 68 &&
     adx14 >= 20 &&
-    stretchAboveEma21Pct <= 2.4;
+    stretchAboveEma21Pct >= 0 &&
+    stretchAboveEma21Pct <= 3.0;
 
-  const isBearishTrend =
-    !isBullishTrend &&
+  const isCleanShortBreakdown =
+    !isCleanLongBreakout &&
     ema9 < ema21 &&
     ema21 < ema50 &&
     ema21Falling &&
-    entryPrice <= ema9 * 1.002 &&
-    rsi14 >= 40 &&
-    rsi14 <= 58 &&
+    emaSepPct >= 0.0005 &&
+    Boolean(lastBar && lastBar.close < support18 && lastBar.close < lastBar.open) &&
+    candleBodyAtrRatio >= 0.6 &&
+    candidate.volumeSpikeRatio15m >= 1.5 &&
+    rsi14 >= 32 &&
+    rsi14 <= 48 &&
     adx14 >= 20 &&
-    stretchBelowEma21Pct <= 2.4;
+    stretchBelowEma21Pct >= 0 &&
+    stretchBelowEma21Pct <= 3.0;
+
+  const isCleanBreakout = isCleanLongBreakout || isCleanShortBreakdown;
+
+  // Strict LONG vs SHORT (1x) qualification (Pullback-Reclaim OR Clean Breakout)
+  const isBullishTrend =
+    (ema9 > ema21 &&
+      ema21 > ema50 &&
+      ema21Rising &&
+      entryPrice >= ema9 * 0.998 &&
+      rsi14 >= 42 &&
+      rsi14 <= 60 &&
+      adx14 >= 20 &&
+      stretchAboveEma21Pct <= 2.4) ||
+    isCleanLongBreakout;
+
+  const isBearishTrend =
+    !isBullishTrend &&
+    ((ema9 < ema21 &&
+      ema21 < ema50 &&
+      ema21Falling &&
+      entryPrice <= ema9 * 1.002 &&
+      rsi14 >= 40 &&
+      rsi14 <= 58 &&
+      adx14 >= 20 &&
+      stretchBelowEma21Pct <= 2.4) ||
+      isCleanShortBreakdown);
 
   const direction: SignalDirection = isBullishTrend
     ? "LONG"
     : isBearishTrend
       ? "SHORT"
       : "SKIP";
+
+  const setupType: SetupType =
+    direction === "LONG"
+      ? isCleanLongBreakout
+        ? "CLEAN_BREAKOUT"
+        : isPullbackReclaim
+          ? "PULLBACK_RECLAIM"
+          : "NONE"
+      : direction === "SHORT"
+        ? isCleanShortBreakdown
+          ? "CLEAN_BREAKOUT"
+          : isRallyRejection
+            ? "RALLY_REJECTION"
+            : "NONE"
+        : "NONE";
 
   const isBearishBias = ema9 < ema21;
   let techScore = 25;
@@ -524,12 +601,15 @@ export async function runTechnicianAgent(
     if (ema21 < ema50) techScore += 12;
     if (ema21Falling) techScore += 6;
     if (isRallyRejection) techScore += 16;
+    else if (isCleanShortBreakdown) techScore += 16;
     if (rsi14 >= 40 && rsi14 <= 56) techScore += 20;
+    else if (isCleanShortBreakdown && rsi14 >= 32 && rsi14 < 40) techScore += 16;
     else if (rsi14 > 56 && rsi14 <= 58) techScore += 12;
     else if (rsi14 < 40 || rsi14 > 65) techScore -= 18;
     if (adx14 >= 25) techScore += 4;
     else if (isChoppyMarket) techScore -= 12;
     if (distToEma9Pct <= 1.2 && stretchBelowEma21Pct <= 2.2) techScore += 8;
+    else if (isCleanShortBreakdown && stretchBelowEma21Pct <= 3.0) techScore += 6;
     else if (stretchBelowEma21Pct > 2.2) techScore -= 16;
     if (distBelowResPct <= 3.5) techScore += 4;
     techScore += 6;
@@ -538,13 +618,16 @@ export async function runTechnicianAgent(
     if (ema21 > ema50) techScore += 12;
     if (ema21Rising) techScore += 6;
     if (isPullbackReclaim) techScore += 16;
+    else if (isCleanLongBreakout) techScore += 16;
     if (rsi14 >= 44 && rsi14 <= 60) techScore += 20;
+    else if (isCleanLongBreakout && rsi14 > 60 && rsi14 <= 68) techScore += 16;
     else if (rsi14 >= 42 && rsi14 < 44) techScore += 12;
     else if (rsi14 > 60 && rsi14 <= 65) techScore += 2;
     else if (rsi14 > 65 || rsi14 < 38) techScore -= 18;
     if (adx14 >= 25) techScore += 4;
     else if (isChoppyMarket) techScore -= 12;
     if (distToEma9Pct <= 1.2 && stretchAboveEma21Pct <= 2.2) techScore += 8;
+    else if (isCleanLongBreakout && stretchAboveEma21Pct <= 3.0) techScore += 6;
     else if (stretchAboveEma21Pct > 2.2) techScore -= 16;
     if (distAboveSupportPct <= 3.5) techScore += 4;
     techScore += 6;
@@ -553,14 +636,17 @@ export async function runTechnicianAgent(
 
   const isSwingTech =
     direction === "SHORT"
-      ? ema9 < ema21 * 0.997 && ema21 < ema50 && rsi14 >= 40 && rsi14 <= 56 && atrPct >= 0.4
-      : ema9 > ema21 * 1.003 && ema21 > ema50 && rsi14 >= 44 && rsi14 <= 60 && atrPct >= 0.4;
+      ? ema9 < ema21 * 0.997 && ema21 < ema50 && rsi14 >= 34 && rsi14 <= 56 && atrPct >= 0.4
+      : ema9 > ema21 * 1.003 && ema21 > ema50 && rsi14 >= 44 && rsi14 <= 66 && atrPct >= 0.4;
   const tradeMode: TradeMode = modeHint ?? (isSwingTech ? "SWING" : "INTRADAY");
 
   const baseResult: TechnicalAnalysisResult = {
     symbol: candidate.symbol,
     direction,
     tradeMode,
+    setupType,
+    isCleanBreakout,
+    candleBodyAtrRatio,
     entryPrice: roundPrice(entryPrice),
     stopLossPrice: 0,
     takeProfitPrice: 0,

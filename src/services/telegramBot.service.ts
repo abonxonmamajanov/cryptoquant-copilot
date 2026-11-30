@@ -8,7 +8,7 @@ import {
 import { getLatestPipelineSnapshot } from "./pipeline.service";
 import { generatePortfolioPdfBuffer } from "./pdfReport.service";
 import { triggerPipelineRunNow } from "./scheduler.service";
-import { sendDailySummaryNow } from "./dailyReport.service";
+import { sendDailySummaryNow, sendWeeklySummaryNow } from "./dailyReport.service";
 import { analyzeTokenOnDemand } from "./tokenCheck.service";
 import { fetchMexcKlines, fetchMexcTickerPrice } from "./mexcClient.service";
 import { generate15mChartPng } from "./chartGenerator.service";
@@ -33,10 +33,14 @@ import {
 } from "./subscription.service";
 import { addPriceAlert, listPriceAlerts, removePriceAlert } from "./priceAlert.service";
 import { calculatePositionRisk } from "../utils/tradingSession";
-import { getActiveNewsShield } from "./newsShield.service";
+import {
+  formatUpcomingNewsTelegramText,
+  refreshMacroNewsCalendar
+} from "./newsShield.service";
 import {
   formatAllTimeTrackerTelegramText,
-  get24hSignalReport
+  get24hSignalReport,
+  getWeeklySignalReport
 } from "./signalTracker.service";
 import { pushActivityLog } from "./activityLog.service";
 import {
@@ -48,6 +52,9 @@ import {
   setRwaEnabled
 } from "./rwaStocks.service";
 import { triggerRwaScanNow } from "./rwaScheduler.service";
+import { getLatestSpot1dSnapshot } from "./spot1d.service";
+import { triggerSpot1dScanNow } from "./spot1dScheduler.service";
+import { fetchNyMacroSnapshot, formatNyMacroTelegramCard } from "./nyMacro.service";
 
 const BRAND_MOTTO = "Tez foyda emas — doimiy xotirjam, aniq savdo";
 
@@ -398,11 +405,73 @@ export function startTelegramBot(): void {
     });
 
     bot.command("news", async (ctx) => {
-      const shield = getActiveNewsShield();
-      const text = shield.active
-        ? `🚨 *USD MACRO NEWS SHIELD — FAOL!*\n\n📰 Tadbir: *${shield.eventTitle || "High-Impact USD News"}*\n🛡️ Holat: ${shield.reason || "Yangi signallar vaqtincha bloklangan."}`
-        : `🛡️ *USD Macro News Shield — SOKIN*\n\n✅ Hozircha yuqori ta'sirli AQSh makroiqtisodiy yangiliklari (CPI/FOMC/NFP) blokirovkasi faol emas. 5-agent tizimi odatiy rejimda ishlamoqda.`;
-      await ctx.reply(text, { parse_mode: "Markdown", reply_markup: buildMainMenu() });
+      await refreshMacroNewsCalendar().catch(() => {});
+      await ctx.reply(formatUpcomingNewsTelegramText(), {
+        parse_mode: "Markdown",
+        reply_markup: buildMainMenu()
+      });
+    });
+
+    bot.command("spot", async (ctx) => {
+      try {
+        await ctx.reply("🔭 *1D Spot Investor* skaneri tekshirilmoqda...", { parse_mode: "Markdown" });
+        let snap = getLatestSpot1dSnapshot();
+        if (!snap) {
+          snap = await triggerSpot1dScanNow(false);
+        }
+        const lines = [
+          `💎 *CRYPTOQUANT — 1D SPOT INVESTOR SIGNALLARI*`,
+          `📊 *Tekshirilgan:* ${snap.scannedCount} ta ($4.5M+ likvid) | *Topilgan:* ${snap.signalsFound} ta`,
+          ``
+        ];
+        if (snap.candidates.length === 0) {
+          lines.push(
+            `_Hozircha 1D (EMA50 > EMA200, RSI 40–65, 1.5x hajm) shartiga to'liq mos koin topilmadi._`
+          );
+        } else {
+          for (const c of snap.candidates.slice(0, 6)) {
+            lines.push(
+              `• *${c.symbol}* — Entry: \`${c.entryPrice}\` | TP1: \`${c.tp1Price}\` | TP2: \`${c.tp2Price}\` | SL: \`${c.stopLossPrice}\` (RSI ${c.rsi14}, Hajm ${c.volumeRatio15d}x)`
+            );
+          }
+        }
+        await ctx.reply(lines.join("\n"), { parse_mode: "Markdown", reply_markup: buildMainMenu() });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Spot 1D xatosi";
+        await ctx.reply(`❌ Spot 1D tekshiruvda xatolik: ${msg}`);
+      }
+    });
+
+    bot.command("weekly", async (ctx) => {
+      try {
+        const res = await sendWeeklySummaryNow();
+        await ctx.reply(res.formattedText, {
+          parse_mode: "Markdown",
+          reply_markup: buildMainMenu()
+        });
+      } catch {
+        const weekly = getWeeklySignalReport();
+        await ctx.reply(weekly.formattedTelegramText, {
+          parse_mode: "Markdown",
+          reply_markup: buildMainMenu()
+        });
+      }
+    });
+
+    bot.command("macro", async (ctx) => {
+      try {
+        await ctx.reply("🌐 *SPX, DXY, US10Y va BTC* jonli makro tahlili tayyorlanmoqda...", {
+          parse_mode: "Markdown"
+        });
+        const snap = await fetchNyMacroSnapshot("On-Demand Makro Tahlil");
+        await ctx.reply(formatNyMacroTelegramCard("Global Makro Tahlil 🌐", snap), {
+          parse_mode: "Markdown",
+          reply_markup: buildMainMenu()
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Makro tahlil xatosi";
+        await ctx.reply(`❌ Makro tahlil olinmadi: ${msg}`);
+      }
     });
 
     bot.command("alert", async (ctx) => {
@@ -1043,8 +1112,11 @@ export function startTelegramBot(): void {
         { command: "direction", description: "Yo'nalish (LONG / SHORT 1x / Ikkalasi)" },
         { command: "mode", description: "Rejim tanlash (Hybrid/Intraday/Swing)" },
         { command: "positions", description: "Ochiq demo savdolarim" },
-        { command: "news", description: "USD Macro News Shield holati" },
-        { command: "summary", description: "24 soatlik signal hisoboti" },
+        { command: "spot", description: "1D Spot Investor signallari" },
+        { command: "macro", description: "SPX / DXY / US10Y jonli makro tahlil" },
+        { command: "news", description: "USD Macro News Shield (CPI/FOMC/NFP)" },
+        { command: "summary", description: "24 soatlik signal hisoboti (AI)" },
+        { command: "weekly", description: "7 kunlik yulduzlar va strategiyalar hisoboti" },
         { command: "pdf", description: "PDF demo portfel hisoboti" },
         { command: "alert", description: "Shaxsiy narx eslatma (/alert BTC 95000)" },
         { command: "calc", description: "Pozitsiya & risk kalkulyatori" }

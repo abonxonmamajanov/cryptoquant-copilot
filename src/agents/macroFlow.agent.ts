@@ -10,6 +10,7 @@ export interface MacroFlowResult {
   btcTrend1h?: TrendRegime;
   btcTrend4h?: TrendRegime;
   btcAbove4hEma50?: boolean;
+  above1hEma50?: boolean;
   above4hEma50?: boolean;
   below4hEma50?: boolean;
   bidDepthUsd: number;
@@ -21,6 +22,8 @@ export interface MacroFlowResult {
   trend4h?: TrendRegime;
   fundingRatePct?: number | null;
   fundingRate?: { fundingRatePct?: number | null } | null;
+  openInterestUsd?: number | null;
+  openInterestChange1hPct?: number | null;
   exchanges?: string[];
   macroScore: number;
   summary: string;
@@ -37,6 +40,7 @@ interface BtcMacroSnapshot {
 
 let cachedBtcMacro: BtcMacroSnapshot | null = null;
 const fundingCache = new Map<string, { ratePct: number | null; ts: number }>();
+const oiCache = new Map<string, { oiUsd: number | null; change1hPct: number | null; ts: number }>();
 
 function calcEma(values: number[], period: number): number {
   if (values.length === 0) return 0;
@@ -53,7 +57,8 @@ async function detectTimeframeTrend(
   interval: "1h" | "4h"
 ): Promise<{ regime: TrendRegime; aboveEma50: boolean }> {
   try {
-    const limit = interval === "4h" ? 65 : 40;
+    // Stage 8.0 fix: fetch 120 candles for both 1h and 4h so EMA(50) is fully warmed up
+    const limit = 120;
     const klines = await fetchMexcKlines(symbol, interval, limit);
     if (klines.length < 10) return { regime: "NEUTRAL", aboveEma50: true };
     const closed = klines.slice(0, klines.length - 1);
@@ -62,7 +67,7 @@ async function detectTimeframeTrend(
     const ema21 = calcEma(closes, 21);
     const ema50 = calcEma(closes, 50);
     const last = closes[closes.length - 1];
-    const aboveEma50 = closes.length >= 45 ? last > ema50 && ema21 >= ema50 * 0.995 : true;
+    const aboveEma50 = closes.length >= 50 ? last > ema50 && ema21 >= ema50 * 0.995 : true;
 
     if (ema9 > ema21 * 1.001 && last >= ema9 * 0.998) return { regime: "BULLISH", aboveEma50 };
     if (ema9 < ema21 * 0.999 && last <= ema9 * 1.002) return { regime: "BEARISH", aboveEma50 };
@@ -116,7 +121,70 @@ async function getFundingRatePct(symbol: string): Promise<number | null> {
   }
 }
 
-async function getBtcMacroState(): Promise<BtcMacroSnapshot> {
+/**
+ * Stage 8.0: Futures Open Interest (OI) 1-hour delta via public endpoints (Binance primary + Bybit fallback).
+ */
+export async function getOpenInterestSnapshot(
+  symbol: string
+): Promise<{ oiUsd: number | null; change1hPct: number | null }> {
+  const sym = symbol.toUpperCase().trim();
+  const now = Date.now();
+  const hit = oiCache.get(sym);
+  if (hit && now - hit.ts < 5 * 60 * 1000) {
+    return { oiUsd: hit.oiUsd, change1hPct: hit.change1hPct };
+  }
+
+  // 1. Binance Futures public openInterestHist
+  try {
+    const res = await axios.get<
+      Array<{ sumOpenInterest?: string; sumOpenInterestValue?: string; timestamp?: number }>
+    >(
+      `https://fapi.binance.com/futures/data/openInterestHist?symbol=${encodeURIComponent(sym)}&period=15m&limit=5`,
+      { timeout: 4500, httpsAgent: resilientHttpsAgent }
+    );
+    const rows = Array.isArray(res.data) ? res.data : [];
+    if (rows.length >= 2) {
+      const oldest = Number(rows[0]?.sumOpenInterestValue || 0);
+      const latest = Number(rows[rows.length - 1]?.sumOpenInterestValue || 0);
+      if (Number.isFinite(oldest) && oldest > 0 && Number.isFinite(latest) && latest > 0) {
+        const change1hPct = Number((((latest - oldest) / oldest) * 100).toFixed(2));
+        const oiUsd = Math.round(latest);
+        oiCache.set(sym, { oiUsd, change1hPct, ts: now });
+        return { oiUsd, change1hPct };
+      }
+    }
+  } catch {
+    // Fallback to Bybit below
+  }
+
+  // 2. Bybit v5 Linear public open-interest fallback (newest-first list)
+  try {
+    const res = await axios.get<{
+      result?: { list?: Array<{ openInterest?: string; timestamp?: string }> };
+    }>(
+      `https://api.bybit.com/v5/market/open-interest?category=linear&symbol=${encodeURIComponent(sym)}&intervalTime=15min&limit=5`,
+      { timeout: 4500, httpsAgent: resilientHttpsAgent }
+    );
+    const rows = res.data?.result?.list ?? [];
+    if (rows.length >= 2) {
+      const latest = Number(rows[0]?.openInterest || 0);
+      const oldest = Number(rows[rows.length - 1]?.openInterest || 0);
+      if (Number.isFinite(oldest) && oldest > 0 && Number.isFinite(latest) && latest > 0) {
+        const change1hPct = Number((((latest - oldest) / oldest) * 100).toFixed(2));
+        const oiUsd = Math.round(latest);
+        oiCache.set(sym, { oiUsd, change1hPct, ts: now });
+        return { oiUsd, change1hPct };
+      }
+    }
+  } catch {
+    // Graceful degradation for symbols not on Binance/Bybit Futures
+  }
+
+  oiCache.set(sym, { oiUsd: null, change1hPct: null, ts: now });
+  return { oiUsd: null, change1hPct: null };
+}
+
+export async function getBtcMacroState(): Promise<BtcMacroSnapshot> {
   const now = Date.now();
   if (cachedBtcMacro && now - cachedBtcMacro.ts < 60_000) {
     return cachedBtcMacro;
@@ -127,7 +195,6 @@ async function getBtcMacroState(): Promise<BtcMacroSnapshot> {
       detectTimeframeTrend("BTCUSDT", "1h"),
       detectTimeframeTrend("BTCUSDT", "4h")
     ]);
-    // True rolling 60-minute BTC move (avoids 1-minute-old 0.00% hourly candle blind spot)
     let change1hPct = 0;
     if (k15.length >= 5) {
       const latestClose = k15[k15.length - 1].close;
@@ -159,18 +226,22 @@ async function getBtcMacroState(): Promise<BtcMacroSnapshot> {
 
 export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult> {
   const started = Date.now();
-  const [book, binanceBook, btcMacro, trend1hInfo, trend4hInfo, fundingRatePct] = await Promise.all([
-    fetchMexcOrderBook(symbol, 20),
-    fetchBinanceOrderBookDepth(symbol),
-    getBtcMacroState(),
-    detectTimeframeTrend(symbol, "1h"),
-    detectTimeframeTrend(symbol, "4h"),
-    getFundingRatePct(symbol)
-  ]);
+  const [book, binanceBook, btcMacro, trend1hInfo, trend4hInfo, fundingRatePct, oiSnap] =
+    await Promise.all([
+      fetchMexcOrderBook(symbol, 20),
+      fetchBinanceOrderBookDepth(symbol),
+      getBtcMacroState(),
+      detectTimeframeTrend(symbol, "1h"),
+      detectTimeframeTrend(symbol, "4h"),
+      getFundingRatePct(symbol),
+      getOpenInterestSnapshot(symbol)
+    ]);
 
   const trend1h = trend1hInfo.regime;
   const trend4h = trend4hInfo.regime;
+  const above1hEma50 = trend1hInfo.aboveEma50;
   const above4hEma50 = trend4hInfo.aboveEma50;
+  const below4hEma50 = !above4hEma50;
   const btcChange1hPct = btcMacro.change1hPct;
 
   const mexcBidUsd = book.bids.reduce((sum, [p, q]) => sum + p * q, 0);
@@ -217,6 +288,7 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
   else if (trend4h === "BEARISH") macroScore -= 12;
 
   if (above4hEma50) macroScore += 4;
+  if (typeof oiSnap.change1hPct === "number" && oiSnap.change1hPct >= 1.5) macroScore += 3;
 
   macroScore = Math.max(0, Math.min(100, Math.round(macroScore)));
 
@@ -233,7 +305,11 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
     regime = "BULLISH";
   }
 
-  const summary = `BTC 1s: ${btcChange1hPct >= 0 ? "+" : ""}${btcChange1hPct}% (${btcMacro.trend1h}/${btcMacro.trend4h}), 1H/4H: ${trend1h}/${trend4h}, Bid/Ask: ${bidAskRatio}x (${exchanges.join("+")}), Spread: ${spreadPct}%`;
+  const oiTag =
+    typeof oiSnap.change1hPct === "number"
+      ? `, OI 1s: ${oiSnap.change1hPct >= 0 ? "+" : ""}${oiSnap.change1hPct}%`
+      : "";
+  const summary = `BTC 1s: ${btcChange1hPct >= 0 ? "+" : ""}${btcChange1hPct}% (${btcMacro.trend1h}/${btcMacro.trend4h}), 1H/4H: ${trend1h}/${trend4h}, Bid/Ask: ${bidAskRatio}x (${exchanges.join("+")}), Spread: ${spreadPct}%${oiTag}`;
 
   return {
     symbol,
@@ -241,7 +317,9 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
     btcTrend1h: btcMacro.trend1h,
     btcTrend4h: btcMacro.trend4h,
     btcAbove4hEma50: btcMacro.above4hEma50,
+    above1hEma50,
     above4hEma50,
+    below4hEma50,
     bidDepthUsd,
     askDepthUsd,
     bidAskRatio,
@@ -250,6 +328,8 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
     trend1h,
     trend4h,
     fundingRatePct,
+    openInterestUsd: oiSnap.oiUsd,
+    openInterestChange1hPct: oiSnap.change1hPct,
     exchanges,
     macroScore,
     summary,

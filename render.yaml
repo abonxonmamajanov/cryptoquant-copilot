@@ -11,10 +11,14 @@ services:
         value: production
       - key: DATABASE_URL
         sync: false
+      - key: DIRECT_URL
+        sync: false
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_CHANNEL_ID
         sync: false
+      - key: OWNER_ONLY_MODE
+        value: "true"
       - key: MEXC_API_KEY
         sync: false
       - key: MEXC_API_SECRET
@@ -23,3 +27,15 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3-flash-preview
+      - key: SCOUT_MIN_QUOTE_VOLUME_24H
+        value: "1500000"
+      - key: SCOUT_MAX_UNIVERSE
+        value: "280"
+      - key: SCOUT_WILDCARD_SLOTS
+        value: "20"
+      - key: SPOT_1D_ENABLED
+        value: "true"
+      - key: NY_MACRO_ENABLED
+        value: "true"

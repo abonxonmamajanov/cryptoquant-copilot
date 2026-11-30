@@ -2,6 +2,15 @@ import fs from "fs";
 import path from "path";
 import { EvaluatedSignalRecord } from "./pipeline.service";
 import { CircuitBreakerStatus, getCircuitBreakerStatus } from "./cooldown.service";
+import { fetchMexcKlines } from "./mexcClient.service";
+import {
+  loadKvStateFromDb,
+  persistDualState,
+  registerDbHydrator,
+  upsertTrackedSignalNonBlocking
+} from "./persistence.service";
+import type { SignalStrategyType } from "../agents/criticRisk.agent";
+import type { Spot1dCandidate } from "./spot1d.service";
 
 export type TrackedSignalOutcome =
   | "ACTIVE"
@@ -12,11 +21,19 @@ export type TrackedSignalOutcome =
   | "SL_HIT"
   | "EXPIRED";
 
+export interface CandlePriceRange {
+  high: number;
+  low: number;
+  last: number;
+}
+
 export interface TrackedSignalItem {
   id: string;
   symbol: string;
   direction: "LONG" | "SHORT";
-  tradeMode: "INTRADAY" | "SWING";
+  tradeMode: "INTRADAY" | "SWING" | "SPOT_1D";
+  strategyType?: SignalStrategyType;
+  stars?: number;
   entryPrice: number;
   tp1Price: number;
   tp2Price: number;
@@ -29,10 +46,47 @@ export interface TrackedSignalItem {
   trailingStep2Active?: boolean;
   status: TrackedSignalOutcome;
   telegramMessageId: number | null;
+  recipientMessageIds?: Record<string, number>;
   sentAt: string;
   closedAt: string | null;
   finalPnlPct: number | null;
   runnerPnlPct?: number | null;
+  slPostMortemAi?: string | null;
+}
+
+export interface StarTierBreakdownItem {
+  stars: number;
+  total: number;
+  tp: number;
+  be: number;
+  sl: number;
+  accuracyPct: number;
+  netPnlPct: number;
+}
+
+export interface StrategyBreakdownItem {
+  strategy: SignalStrategyType;
+  total: number;
+  tp: number;
+  be: number;
+  sl: number;
+  accuracyPct: number;
+  netPnlPct: number;
+}
+
+export interface SignalWeeklyReport {
+  generatedAt: string;
+  total: number;
+  tpCount: number;
+  beCount: number;
+  slCount: number;
+  accuracyPct: number;
+  netPnlPct: number;
+  byStars: StarTierBreakdownItem[];
+  byStrategy: StrategyBreakdownItem[];
+  byCoin: Coin24hReportItem[];
+  statsSummaryForAi: string;
+  formattedTelegramText: string;
 }
 
 export interface SignalMilestoneAlert {
@@ -116,7 +170,9 @@ const DATA_DIR = path.join(process.cwd(), "data");
 const TRACKER_FILE = path.join(DATA_DIR, "tracked_signals.json");
 const MAX_HOLD_INTRADAY_MS = 24 * 60 * 60 * 1000;
 const MAX_HOLD_SWING_MS = 5 * 24 * 60 * 60 * 1000;
+const MAX_HOLD_SPOT_1D_MS = 45 * 24 * 60 * 60 * 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_HISTORY_RETAINED = 500;
 const BRAND_MOTTO = "Tez foyda emas — doimiy xotirjam, aniq savdo";
 
@@ -174,11 +230,37 @@ function dirPctDiff(direction: "LONG" | "SHORT", entry: number, target: number):
 function normalizeTrackedItem(raw: Partial<TrackedSignalItem>): TrackedSignalItem {
   const finalPnl = typeof raw.finalPnlPct === "number" ? raw.finalPnlPct : null;
   const direction: "LONG" | "SHORT" = raw.direction === "SHORT" ? "SHORT" : "LONG";
+  const tradeMode: TrackedSignalItem["tradeMode"] =
+    raw.tradeMode === "SWING"
+      ? "SWING"
+      : raw.tradeMode === "SPOT_1D"
+        ? "SPOT_1D"
+        : "INTRADAY";
+  const strategyType: SignalStrategyType =
+    raw.strategyType === "RALLY_REJECTION" ||
+    raw.strategyType === "CLEAN_BREAKOUT" ||
+    raw.strategyType === "SPOT_1D" ||
+    raw.strategyType === "PULLBACK_RECLAIM"
+      ? raw.strategyType
+      : tradeMode === "SPOT_1D"
+        ? "SPOT_1D"
+        : direction === "SHORT"
+          ? "RALLY_REJECTION"
+          : "PULLBACK_RECLAIM";
+  const stars =
+    typeof raw.stars === "number" && Number.isFinite(raw.stars)
+      ? Math.max(1, Math.min(5, Math.round(raw.stars)))
+      : tradeMode === "SPOT_1D"
+        ? 5
+        : 3;
+
   return {
     id: String(raw.id ?? `sig_${Date.now()}`),
     symbol: String(raw.symbol ?? ""),
     direction,
-    tradeMode: raw.tradeMode === "SWING" ? "SWING" : "INTRADAY",
+    tradeMode,
+    strategyType,
+    stars,
     entryPrice: Number(raw.entryPrice ?? 0),
     tp1Price: Number(raw.tp1Price ?? 0),
     tp2Price: Number(raw.tp2Price ?? 0),
@@ -191,10 +273,15 @@ function normalizeTrackedItem(raw: Partial<TrackedSignalItem>): TrackedSignalIte
     trailingStep2Active: Boolean(raw.trailingStep2Active),
     status: (raw.status as TrackedSignalOutcome) ?? "ACTIVE",
     telegramMessageId: typeof raw.telegramMessageId === "number" ? raw.telegramMessageId : null,
+    recipientMessageIds:
+      raw.recipientMessageIds && typeof raw.recipientMessageIds === "object"
+        ? raw.recipientMessageIds
+        : undefined,
     sentAt: String(raw.sentAt ?? new Date().toISOString()),
     closedAt: raw.closedAt ?? null,
     finalPnlPct: finalPnl,
-    runnerPnlPct: typeof raw.runnerPnlPct === "number" ? raw.runnerPnlPct : finalPnl
+    runnerPnlPct: typeof raw.runnerPnlPct === "number" ? raw.runnerPnlPct : finalPnl,
+    slPostMortemAi: raw.slPostMortemAi ?? null
   };
 }
 
@@ -222,13 +309,22 @@ function loadState(): TrackerState {
 }
 
 function saveState(): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(TRACKER_FILE, JSON.stringify(state, null, 2), "utf-8");
-  } catch {
-    // Non-fatal
-  }
+  persistDualState("tracked_signals", "tracked_signals.json", state);
 }
+
+registerDbHydrator(async () => {
+  const remote = await loadKvStateFromDb<Partial<TrackerState>>("tracked_signals");
+  if (remote && Array.isArray(remote.active) && Array.isArray(remote.history)) {
+    state = {
+      active: remote.active.map(normalizeTrackedItem),
+      history: remote.history.map(normalizeTrackedItem),
+      archivedTotals: {
+        ...emptyArchivedTotals(),
+        ...(remote.archivedTotals ?? {})
+      }
+    };
+  }
+});
 
 function archiveOverflowItem(sig: TrackedSignalItem): void {
   const pnl = sig.finalPnlPct ?? 0;
@@ -263,7 +359,8 @@ export function getAtRiskActiveCount(): number {
 
 export function registerDispatchedSignal(
   record: EvaluatedSignalRecord,
-  telegramMessageId: number | null = null
+  telegramMessageId: number | null = null,
+  recipientMessageIds?: Record<string, number>
 ): TrackedSignalItem {
   state.active = state.active.filter((s) => s.symbol !== record.scout.symbol);
 
@@ -282,12 +379,22 @@ export function registerDispatchedSignal(
   const tp3 =
     record.technician.tp3Price ??
     roundTrackerPrice(entry + signDir * risk * (tradeMode === "SWING" ? 4.6 : 4.0));
+  const strategyType: SignalStrategyType =
+    record.criticRisk.strategyType ??
+    (record.technician.isCleanBreakout
+      ? "CLEAN_BREAKOUT"
+      : direction === "SHORT"
+        ? "RALLY_REJECTION"
+        : "PULLBACK_RECLAIM");
+  const stars = record.criticRisk.longTermStars?.count ?? 3;
 
   const item: TrackedSignalItem = {
     id: `sig_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     symbol: record.scout.symbol,
     direction,
     tradeMode,
+    strategyType,
+    stars,
     entryPrice: entry,
     tp1Price: tp1,
     tp2Price: tp2,
@@ -300,31 +407,117 @@ export function registerDispatchedSignal(
     trailingStep2Active: false,
     status: "ACTIVE",
     telegramMessageId: typeof telegramMessageId === "number" ? telegramMessageId : null,
+    recipientMessageIds,
     sentAt: new Date().toISOString(),
     closedAt: null,
     finalPnlPct: null,
-    runnerPnlPct: null
+    runnerPnlPct: null,
+    slPostMortemAi: null
   };
 
   state.active.push(item);
   saveState();
+  upsertTrackedSignalNonBlocking(item);
   return item;
+}
+
+export function registerSpot1dSignal(
+  candidate: Spot1dCandidate,
+  telegramMessageId: number | null = null,
+  recipientMessageIds?: Record<string, number>
+): TrackedSignalItem {
+  state.active = state.active.filter((s) => s.symbol !== candidate.symbol);
+  const item: TrackedSignalItem = {
+    id: `spot1d_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    symbol: candidate.symbol,
+    direction: "LONG",
+    tradeMode: "SPOT_1D",
+    strategyType: "SPOT_1D",
+    stars: 5,
+    entryPrice: candidate.entryPrice,
+    tp1Price: candidate.tp1Price,
+    tp2Price: candidate.tp2Price,
+    tp3Price: candidate.tp3Price,
+    stopLossPrice: candidate.stopLossPrice,
+    initialStopLossPrice: candidate.stopLossPrice,
+    tp1Hit: false,
+    tp2Hit: false,
+    tp3Hit: false,
+    trailingStep2Active: false,
+    status: "ACTIVE",
+    telegramMessageId: typeof telegramMessageId === "number" ? telegramMessageId : null,
+    recipientMessageIds,
+    sentAt: new Date().toISOString(),
+    closedAt: null,
+    finalPnlPct: null,
+    runnerPnlPct: null,
+    slPostMortemAi: null
+  };
+  state.active.push(item);
+  saveState();
+  upsertTrackedSignalNonBlocking(item);
+  return item;
+}
+
+export function attachSlPostMortemToSignal(signalId: string, aiReason: string): void {
+  const hit = state.history.find((s) => s.id === signalId);
+  if (hit) {
+    hit.slPostMortemAi = aiReason;
+    saveState();
+    upsertTrackedSignalNonBlocking(hit);
+  }
+}
+
+export async function evaluateTrackedSignalsWithWicks(
+  priceMap: Map<string, number>,
+  now = Date.now()
+): Promise<SignalMilestoneAlert[]> {
+  if (state.active.length === 0) return [];
+  const candleRangeMap = new Map<string, CandlePriceRange>();
+
+  await Promise.all(
+    state.active.map(async (sig) => {
+      const last = priceMap.get(sig.symbol);
+      try {
+        const k1m = await fetchMexcKlines(sig.symbol, "1m", 3);
+        const sentMs = new Date(sig.sentAt).getTime();
+        // Only include 1m candles whose closeTime is after the signal was sent
+        const validBars = k1m.filter((k) => k.closeTime >= sentMs);
+        if (validBars.length > 0) {
+          const high = Math.max(...validBars.map((k) => k.high), last ?? 0);
+          const lowCandidates = validBars.map((k) => k.low).filter((v) => v > 0);
+          if (last && last > 0) lowCandidates.push(last);
+          const low = Math.min(...lowCandidates);
+          const current = last && last > 0 ? last : validBars[validBars.length - 1].close;
+          candleRangeMap.set(sig.symbol, { high, low, last: current });
+        }
+      } catch {
+        // Fallback to priceMap snapshot
+      }
+    })
+  );
+
+  return evaluateTrackedSignals(priceMap, now, candleRangeMap);
 }
 
 export function evaluateTrackedSignals(
   priceMap: Map<string, number>,
-  now = Date.now()
+  now = Date.now(),
+  candleRangeMap?: Map<string, CandlePriceRange>
 ): SignalMilestoneAlert[] {
   const alerts: SignalMilestoneAlert[] = [];
   const stillActive: TrackedSignalItem[] = [];
   let changed = false;
 
   for (const sig of state.active) {
-    const live = priceMap.get(sig.symbol);
+    const range = candleRangeMap?.get(sig.symbol);
+    const live = range?.last ?? priceMap.get(sig.symbol);
     if (!live || !Number.isFinite(live) || live <= 0) {
       stillActive.push(sig);
       continue;
     }
+    const barHigh = range ? Math.max(range.high, live) : live;
+    const barLow = range ? Math.min(range.low, live) : live;
 
     const isShort = sig.direction === "SHORT";
     const dirLabel = isShort ? "SHORT 1x" : "LONG";
@@ -346,16 +539,19 @@ export function evaluateTrackedSignals(
       ? roundTrackerPrice(sig.entryPrice - risk * 0.5)
       : roundTrackerPrice(sig.entryPrice + risk * 0.5);
 
-    const hitTp2 = isShort ? live <= sig.tp2Price : live >= sig.tp2Price;
-    const hitTp3 = isShort ? live <= sig.tp3Price : live >= sig.tp3Price;
-    const hitTp1 = isShort ? live <= sig.tp1Price : live >= sig.tp1Price;
-    const hitTrailTrigger = isShort ? live <= trailTriggerPrice : live >= trailTriggerPrice;
-    const hitSl = isShort ? live >= sig.stopLossPrice : live <= sig.stopLossPrice;
+    const hitTp2 = isShort ? barLow <= sig.tp2Price : barHigh >= sig.tp2Price;
+    const hitTp3 = isShort ? barLow <= sig.tp3Price : barHigh >= sig.tp3Price;
+    const hitTp1 = isShort ? barLow <= sig.tp1Price : barHigh >= sig.tp1Price;
+    const hitTrailTrigger = isShort ? barLow <= trailTriggerPrice : barHigh >= trailTriggerPrice;
+    const hitSl = isShort ? barHigh >= sig.stopLossPrice : barLow <= sig.stopLossPrice;
 
     const tashkentSentTime = formatTashkentTime(sig.sentAt);
 
+    // Conservative wick tie-breaker: if a single violent 1m bar hits BOTH initial SL and TP before TP1, count SL first
+    const sameBarSlConflict = !sig.tp1Hit && hitSl && (hitTp1 || hitTp2);
+
     // 1. Check TP2 / TP3 (Full 60/40 Win & Close)
-    if (hitTp2) {
+    if (hitTp2 && !sameBarSlConflict) {
       sig.tp1Hit = true;
       sig.tp2Hit = true;
       sig.tp3Hit = hitTp3;
@@ -387,7 +583,7 @@ export function evaluateTrackedSignals(
     }
 
     // 2. Check TP1 (Lock 60% + Move remaining 40% SL to soft protection)
-    if (!sig.tp1Hit && hitTp1) {
+    if (!sig.tp1Hit && hitTp1 && !sameBarSlConflict) {
       sig.tp1Hit = true;
       if (hitTrailTrigger) {
         sig.trailingStep2Active = true;
@@ -487,7 +683,12 @@ export function evaluateTrackedSignals(
     }
 
     // 4. Check Expiry
-    const maxHold = sig.tradeMode === "SWING" ? MAX_HOLD_SWING_MS : MAX_HOLD_INTRADAY_MS;
+    const maxHold =
+      sig.tradeMode === "SPOT_1D"
+        ? MAX_HOLD_SPOT_1D_MS
+        : sig.tradeMode === "SWING"
+          ? MAX_HOLD_SWING_MS
+          : MAX_HOLD_INTRADAY_MS;
     if (now - new Date(sig.sentAt).getTime() >= maxHold) {
       sig.status = "EXPIRED";
       sig.closedAt = new Date(now).toISOString();
@@ -525,8 +726,192 @@ export function evaluateTrackedSignals(
     const oldest = state.history.pop();
     if (oldest) archiveOverflowItem(oldest);
   }
-  if (changed) saveState();
+  if (changed) {
+    saveState();
+    for (const alert of alerts) {
+      upsertTrackedSignalNonBlocking(alert.signal);
+    }
+  }
   return alerts;
+}
+
+export function getWeeklySignalReport(now = Date.now()): SignalWeeklyReport {
+  const cutoff = now - SEVEN_DAYS_MS;
+  const closed7d = state.history.filter((s) => {
+    const ts = new Date(s.closedAt || s.sentAt).getTime();
+    return Number.isFinite(ts) && ts >= cutoff;
+  });
+
+  let tpCount = 0;
+  let beCount = 0;
+  let slCount = 0;
+  let totalPnl = 0;
+
+  const starMap = new Map<number, { tp: number; be: number; sl: number; pnl: number }>();
+  const stratMap = new Map<SignalStrategyType, { tp: number; be: number; sl: number; pnl: number }>();
+  const coinMap = new Map<string, Coin24hReportItem>();
+
+  for (const s of closed7d) {
+    const pnl = s.finalPnlPct ?? 0;
+    let bucket: "TP" | "BE" | "SL" = "BE";
+    if (s.status === "SL_HIT") {
+      bucket = "SL";
+      slCount++;
+    } else if (s.status === "BREAKEVEN") {
+      bucket = "BE";
+      beCount++;
+    } else if (s.status === "TP1_HIT" || s.status === "TP2_HIT" || s.status === "TP3_HIT") {
+      bucket = "TP";
+      tpCount++;
+    } else if (pnl > 0) {
+      bucket = "TP";
+      tpCount++;
+    } else if (pnl < 0) {
+      bucket = "SL";
+      slCount++;
+    } else {
+      bucket = "BE";
+      beCount++;
+    }
+
+    totalPnl += pnl;
+
+    const st = s.stars ?? 3;
+    const starRow = starMap.get(st) ?? { tp: 0, be: 0, sl: 0, pnl: 0 };
+    if (bucket === "TP") starRow.tp++;
+    else if (bucket === "SL") starRow.sl++;
+    else starRow.be++;
+    starRow.pnl += pnl;
+    starMap.set(st, starRow);
+
+    const strat: SignalStrategyType =
+      s.strategyType ??
+      (s.tradeMode === "SPOT_1D"
+        ? "SPOT_1D"
+        : s.direction === "SHORT"
+          ? "RALLY_REJECTION"
+          : "PULLBACK_RECLAIM");
+    const stratRow = stratMap.get(strat) ?? { tp: 0, be: 0, sl: 0, pnl: 0 };
+    if (bucket === "TP") stratRow.tp++;
+    else if (bucket === "SL") stratRow.sl++;
+    else stratRow.be++;
+    stratRow.pnl += pnl;
+    stratMap.set(strat, stratRow);
+
+    const c = coinMap.get(s.symbol) ?? { symbol: s.symbol, tp: 0, sl: 0, be: 0, netPnlPct: 0 };
+    if (bucket === "TP") c.tp++;
+    else if (bucket === "SL") c.sl++;
+    else c.be++;
+    c.netPnlPct = Number((c.netPnlPct + pnl).toFixed(2));
+    coinMap.set(s.symbol, c);
+  }
+
+  const total = closed7d.length;
+  const accuracyPct = total > 0 ? Number((((tpCount + beCount) / total) * 100).toFixed(1)) : 0;
+  const netPnlPct = Number(totalPnl.toFixed(2));
+
+  const byStars: StarTierBreakdownItem[] = [5, 4, 3, 2, 1]
+    .filter((k) => starMap.has(k))
+    .map((k) => {
+      const r = starMap.get(k)!;
+      const tot = r.tp + r.be + r.sl;
+      return {
+        stars: k,
+        total: tot,
+        tp: r.tp,
+        be: r.be,
+        sl: r.sl,
+        accuracyPct: tot > 0 ? Number((((r.tp + r.be) / tot) * 100).toFixed(1)) : 0,
+        netPnlPct: Number(r.pnl.toFixed(2))
+      };
+    });
+
+  const stratOrder: SignalStrategyType[] = [
+    "PULLBACK_RECLAIM",
+    "RALLY_REJECTION",
+    "CLEAN_BREAKOUT",
+    "SPOT_1D"
+  ];
+  const byStrategy: StrategyBreakdownItem[] = stratOrder
+    .filter((k) => stratMap.has(k))
+    .map((k) => {
+      const r = stratMap.get(k)!;
+      const tot = r.tp + r.be + r.sl;
+      return {
+        strategy: k,
+        total: tot,
+        tp: r.tp,
+        be: r.be,
+        sl: r.sl,
+        accuracyPct: tot > 0 ? Number((((r.tp + r.be) / tot) * 100).toFixed(1)) : 0,
+        netPnlPct: Number(r.pnl.toFixed(2))
+      };
+    });
+
+  const byCoin = Array.from(coinMap.values()).sort((a, b) => b.netPnlPct - a.netPnlPct);
+
+  const starLines =
+    byStars.length > 0
+      ? byStars.map(
+          (st) =>
+            `• ${"⭐".repeat(st.stars)} (${st.stars}/5): ${st.total} ta | ✅ ${st.tp} TP | ⚖️ ${st.be} BE | 🛑 ${st.sl} SL | *${st.accuracyPct}%* (${st.netPnlPct >= 0 ? "+" : ""}${st.netPnlPct}%)`
+        )
+      : ["• _Oxirgi 7 kunda yopilgan signal yo'q._"];
+
+  const stratLabels: Record<SignalStrategyType, string> = {
+    PULLBACK_RECLAIM: "Pullback-Reclaim",
+    RALLY_REJECTION: "Rally-Rejection",
+    CLEAN_BREAKOUT: "Clean Breakout",
+    SPOT_1D: "Spot 1D Investor"
+  };
+  const stratLines =
+    byStrategy.length > 0
+      ? byStrategy.map(
+          (st) =>
+            `• *${stratLabels[st.strategy]}:* ${st.total} ta | ✅ ${st.tp} | 🛑 ${st.sl} | Aniqlik: *${st.accuracyPct}%* (${st.netPnlPct >= 0 ? "+" : ""}${st.netPnlPct}%)`
+        )
+      : [];
+
+  const statsSummaryForAi = [
+    `7 kunlik jami: ${total} ta signal, TP: ${tpCount}, BE: ${beCount}, SL: ${slCount}, Aniqlik: ${accuracyPct}%, Sof PnL: ${netPnlPct >= 0 ? "+" : ""}${netPnlPct}%`,
+    ...byStars.map(
+      (st) => `${st.stars} yulduz: ${st.total} ta, aniqlik ${st.accuracyPct}%, PnL ${st.netPnlPct}%`
+    ),
+    ...byStrategy.map(
+      (st) =>
+        `${stratLabels[st.strategy]}: ${st.total} ta, aniqlik ${st.accuracyPct}%, PnL ${st.netPnlPct}%`
+    )
+  ].join("\n");
+
+  const netSign = netPnlPct >= 0 ? "+" : "";
+  const formattedTelegramText = [
+    `📅 *CRYPTOQUANT-COPILOT — HAFTALIK SAVDO HISOBOTI (7 KUN)*`,
+    ``,
+    `🎯 *Jami yopilgan:* ${total} ta | *Aniqlik (TP+BE):* ${accuracyPct}%`,
+    `✅ *TP:* ${tpCount} | ⚖️ *Breakeven:* ${beCount} | 🛑 *SL:* ${slCount}`,
+    `💰 *Haftalik Sof PnL:* *${netSign}${netPnlPct}%*`,
+    ``,
+    `⭐ *Yulduzlar kesimida:*`,
+    ...starLines,
+    ...(stratLines.length > 0 ? [``, `🧠 *Strategiyalar kesimida:*`, ...stratLines] : []),
+    ``,
+    `_"${BRAND_MOTTO}"_`
+  ].join("\n");
+
+  return {
+    generatedAt: new Date(now).toISOString(),
+    total,
+    tpCount,
+    beCount,
+    slCount,
+    accuracyPct,
+    netPnlPct,
+    byStars,
+    byStrategy,
+    byCoin,
+    statsSummaryForAi,
+    formattedTelegramText
+  };
 }
 
 export function get24hSignalReport(now = Date.now()): Signal24hReport {

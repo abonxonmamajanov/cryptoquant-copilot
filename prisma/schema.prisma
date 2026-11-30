@@ -3,13 +3,22 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 enum SignalDirection {
   LONG
+  SHORT
   SHORT_HEDGE
+}
+
+enum SignalStrategy {
+  PULLBACK_RECLAIM
+  RALLY_REJECTION
+  CLEAN_BREAKOUT
+  SPOT_1D
 }
 
 enum SignalStatus {
@@ -40,21 +49,25 @@ model Signal {
   symbol          String
   exchange        String          @default("MEXC")
   direction       SignalDirection @default(LONG)
+  strategy        SignalStrategy  @default(PULLBACK_RECLAIM)
   status          SignalStatus    @default(PENDING)
   entryPrice      Float
   takeProfitPrice Float
   stopLossPrice   Float
   riskRewardRatio Float
   confidenceScore Int
+  stars           Int             @default(3)
   rejectReason    String?
-  createdAt       DateTime        @default(now())
-  updatedAt       DateTime        @updatedAt
+  createdAt       DateTime        @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime        @updatedAt @db.Timestamptz(6)
 
   agentLogs       AgentLog[]
   demoTrade       DemoTrade?
 
   @@index([symbol, createdAt])
   @@index([status])
+  @@index([strategy, status])
+  @@index([stars, status])
 }
 
 model AgentLog {
@@ -65,11 +78,50 @@ model AgentLog {
   summary     String
   payloadJson Json
   latencyMs   Int
-  createdAt   DateTime  @default(now())
+  createdAt   DateTime  @default(now()) @db.Timestamptz(6)
 
   signal      Signal    @relation(fields: [signalId], references: [id], onDelete: Cascade)
 
   @@index([signalId, agent])
+}
+
+model TrackedSignal {
+  id                    String          @id
+  symbol                String
+  direction             SignalDirection @default(LONG)
+  tradeMode             String          @default("INTRADAY")
+  strategyType          SignalStrategy  @default(PULLBACK_RECLAIM)
+  stars                 Int             @default(3)
+  entryPrice            Float
+  tp1Price              Float
+  tp2Price              Float
+  tp3Price              Float
+  stopLossPrice         Float
+  initialStopLossPrice  Float
+  tp1Hit                Boolean         @default(false)
+  tp2Hit                Boolean         @default(false)
+  tp3Hit                Boolean         @default(false)
+  trailingStep2Active   Boolean         @default(false)
+  status                String          @default("ACTIVE")
+  telegramMessageId     Int?
+  recipientMessagesJson Json?
+  sentAt                DateTime        @db.Timestamptz(6)
+  closedAt              DateTime?       @db.Timestamptz(6)
+  finalPnlPct           Float?
+  runnerPnlPct          Float?
+  slPostMortemAi        String?
+  updatedAt             DateTime        @updatedAt @db.Timestamptz(6)
+
+  @@index([status, sentAt])
+  @@index([symbol, sentAt])
+  @@index([strategyType, status])
+  @@index([stars, status])
+}
+
+model AppStateKV {
+  key       String   @id
+  valueJson Json
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
 }
 
 model DemoPortfolio {
@@ -80,8 +132,8 @@ model DemoPortfolio {
   totalTrades    Int         @default(0)
   winningTrades  Int         @default(0)
   losingTrades   Int         @default(0)
-  createdAt      DateTime    @default(now())
-  updatedAt      DateTime    @updatedAt
+  createdAt      DateTime    @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime    @updatedAt @db.Timestamptz(6)
 
   trades         DemoTrade[]
 }
@@ -96,13 +148,14 @@ model DemoTrade {
   pnlUsd         Float?
   pnlPercent     Float?
   isOpen         Boolean       @default(true)
-  openedAt       DateTime      @default(now())
-  closedAt       DateTime?
+  openedAt       DateTime      @default(now()) @db.Timestamptz(6)
+  closedAt       DateTime?     @db.Timestamptz(6)
 
   portfolio      DemoPortfolio @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
   signal         Signal        @relation(fields: [signalId], references: [id], onDelete: Cascade)
 
   @@index([isOpen])
+  @@index([portfolioId, isOpen])
 }
 
 model UserSubscription {
@@ -111,7 +164,9 @@ model UserSubscription {
   username         String?
   tier             SubscriptionTier @default(FREE)
   riskPreference   String           @default("MODERATE")
-  activeUntil      DateTime?
-  createdAt        DateTime         @default(now())
-  updatedAt        DateTime         @updatedAt
+  activeUntil      DateTime?        @db.Timestamptz(6)
+  createdAt        DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime         @updatedAt @db.Timestamptz(6)
+
+  @@index([tier])
 }

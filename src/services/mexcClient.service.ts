@@ -42,29 +42,35 @@ export function getActiveMexcMirror(): string {
 async function fetchWithMirrorFallback<T>(path: string, timeoutMs = 10000): Promise<T> {
   let lastError: unknown = null;
 
-  for (let attempt = 0; attempt < MEXC_MIRRORS.length; attempt++) {
-    const idx = (activeMirrorIndex + attempt) % MEXC_MIRRORS.length;
-    const baseUrl = MEXC_MIRRORS[idx];
-    const url = `${baseUrl}${path}`;
+  for (let round = 0; round < 2; round++) {
+    let sawRateLimit = false;
+    for (let attempt = 0; attempt < MEXC_MIRRORS.length; attempt++) {
+      const idx = (activeMirrorIndex + attempt) % MEXC_MIRRORS.length;
+      const baseUrl = MEXC_MIRRORS[idx];
+      const url = `${baseUrl}${path}`;
 
-    try {
-      const response = await axios.get<T>(url, {
-        timeout: timeoutMs,
-        httpsAgent: resilientHttpsAgent,
-        headers: {
-          Accept: "application/json",
-          "User-Agent": "CryptoQuant-Copilot/0.3"
+      try {
+        const response = await axios.get<T>(url, {
+          timeout: timeoutMs,
+          httpsAgent: resilientHttpsAgent,
+          headers: {
+            Accept: "application/json",
+            "User-Agent": "CryptoQuant-Copilot/0.8"
+          }
+        });
+        activeMirrorIndex = idx;
+        return response.data;
+      } catch (err) {
+        lastError = err;
+        const axiosErr = err as AxiosError;
+        if (axiosErr.response?.status === 429) {
+          sawRateLimit = true;
+          await new Promise((r) => setTimeout(r, 800 * (round + 1)));
         }
-      });
-      activeMirrorIndex = idx;
-      return response.data;
-    } catch (err) {
-      lastError = err;
-      const axiosErr = err as AxiosError;
-      if (axiosErr.response?.status === 429) {
-        await new Promise((r) => setTimeout(r, 1200));
       }
     }
+    if (!sawRateLimit) break;
+    await new Promise((r) => setTimeout(r, 1500 * (round + 1)));
   }
 
   const msg = lastError instanceof Error ? lastError.message : "All MEXC mirrors failed";
@@ -152,9 +158,11 @@ export async function fetchMexcTickerPrice(symbol: string): Promise<number> {
   return price;
 }
 
+export type MexcKlineInterval = "1m" | "5m" | "15m" | "1h" | "60m" | "4h" | "1d";
+
 export async function fetchMexcKlines(
   symbol: string,
-  interval: "15m" | "1h" | "60m" | "4h" = "15m",
+  interval: MexcKlineInterval = "15m",
   limit = 60
 ): Promise<MexcKline[]> {
   const mexcInterval = interval === "1h" ? "60m" : interval;

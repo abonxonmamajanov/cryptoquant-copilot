@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import { loadKvStateFromDb, persistDualState, registerDbHydrator } from "./persistence.service";
 
 const SIGNAL_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 2 hours standard anti-spam per symbol
 const SL_FIRST_LOCK_MS = 6 * 60 * 60 * 1000; // 6 hours backoff after 1st Stop-Loss on symbol
@@ -72,13 +73,26 @@ function loadState(): PersistedCooldownState {
 }
 
 function saveState(): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(COOLDOWN_FILE, JSON.stringify(state, null, 2), "utf-8");
-  } catch {
-    // Non-fatal on ephemeral disks
-  }
+  persistDualState("cooldown_state", "cooldown_state.json", state);
 }
+
+registerDbHydrator(async () => {
+  const remote = await loadKvStateFromDb<Partial<PersistedCooldownState>>("cooldown_state");
+  if (remote && typeof remote === "object") {
+    state = {
+      dispatchedAt: remote.dispatchedAt && typeof remote.dispatchedAt === "object" ? remote.dispatchedAt : {},
+      symbolBlockedUntil:
+        remote.symbolBlockedUntil && typeof remote.symbolBlockedUntil === "object"
+          ? remote.symbolBlockedUntil
+          : {},
+      symbolSlHistory:
+        remote.symbolSlHistory && typeof remote.symbolSlHistory === "object" ? remote.symbolSlHistory : {},
+      globalSlTimestamps: Array.isArray(remote.globalSlTimestamps) ? remote.globalSlTimestamps : [],
+      circuitBreakerPausedUntil:
+        typeof remote.circuitBreakerPausedUntil === "number" ? remote.circuitBreakerPausedUntil : 0
+    };
+  }
+});
 
 export function getCircuitBreakerStatus(now = Date.now()): CircuitBreakerStatus {
   state.globalSlTimestamps = state.globalSlTimestamps.filter((ts) => now - ts <= CIRCUIT_BREAKER_WINDOW_MS);

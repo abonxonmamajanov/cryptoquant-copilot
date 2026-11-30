@@ -11,6 +11,7 @@ import { fetchMexcKlines } from "../services/mexcClient.service";
 import { generate15mChartPng } from "../services/chartGenerator.service";
 import { getCurrentTradingSession } from "../utils/tradingSession";
 import type { OrderFlowReport } from "../services/orderFlow.service";
+import { getAllSubscribers } from "../services/subscription.service";
 
 export interface ExecutiveDispatchResult {
   symbol: string;
@@ -18,6 +19,7 @@ export interface ExecutiveDispatchResult {
   sent: boolean;
   telegramMessage: string;
   telegramMessageId: number | null;
+  recipientMessageIds?: Record<string, number>;
   chartAttached?: boolean;
   error?: string;
 }
@@ -74,10 +76,22 @@ export function formatThreeLineAgentSummary(
   const softWarning = critic.softWarnings?.[0] || "";
 
   const adxSegment = typeof tech.adx14 === "number" ? ` | ADX: ${Math.round(tech.adx14)}` : "";
+  const oiSegment =
+    typeof macro.openInterestChange1hPct === "number"
+      ? ` | OI: ${macro.openInterestChange1hPct >= 0 ? "+" : ""}${macro.openInterestChange1hPct}%`
+      : "";
+  const stratSegment =
+    critic.strategyType === "CLEAN_BREAKOUT" || tech.isCleanBreakout
+      ? " [Clean Breakout]"
+      : tech.isPullbackReclaim
+        ? " [Pullback]"
+        : tech.isRallyRejection
+          ? " [Rally-Rejection]"
+          : "";
 
   return [
-    `• *Trend:* 15M/${trend1h}/${trend4h} | RSI: ${Math.round(tech.rsi14)} (${rsiStateUz})${adxSegment}`,
-    `• *Bozor:* ${orderFlowProof} | Fundamental: ${fundamentalBadge}`,
+    `• *Trend:* 15M/${trend1h}/${trend4h}${stratSegment} | RSI: ${Math.round(tech.rsi14)} (${rsiStateUz})${adxSegment}`,
+    `• *Bozor:* ${orderFlowProof}${oiSegment} | Fundamental: ${fundamentalBadge}`,
     `• *Eslatma:* ${sessionLabelUz}${softWarning ? " • " + softWarning : ""}`
   ];
 }
@@ -204,9 +218,11 @@ function hasTelegramCredentials(): boolean {
 export async function sendTelegramTextMessage(
   text: string,
   replyToMessageId?: number | null,
-  replyMarkup?: Record<string, unknown>
+  replyMarkup?: Record<string, unknown>,
+  targetChatId?: string
 ): Promise<TelegramSendResult> {
-  if (!hasTelegramCredentials()) {
+  const chatId = (targetChatId || env.TELEGRAM_CHANNEL_ID || "").trim();
+  if (!isConfiguredSecret(env.TELEGRAM_BOT_TOKEN) || !isConfiguredSecret(chatId)) {
     return {
       mode: "DRY_RUN",
       sent: false,
@@ -214,12 +230,14 @@ export async function sendTelegramTextMessage(
     };
   }
 
-  try {
+  const sendPayload = async (useMarkdown: boolean): Promise<TelegramSendResult> => {
     const payload: Record<string, unknown> = {
-      chat_id: env.TELEGRAM_CHANNEL_ID,
-      text,
-      parse_mode: "Markdown"
+      chat_id: chatId,
+      text: useMarkdown ? text : text.replace(/[*_`]/g, "")
     };
+    if (useMarkdown) {
+      payload.parse_mode = "Markdown";
+    }
     if (typeof replyToMessageId === "number" && Number.isFinite(replyToMessageId) && replyToMessageId > 0) {
       payload.reply_to_message_id = replyToMessageId;
       payload.allow_sending_without_reply = true;
@@ -240,7 +258,25 @@ export async function sendTelegramTextMessage(
       sent: true,
       telegramMessageId: msgId
     };
+  };
+
+  try {
+    return await sendPayload(true);
   } catch (err) {
+    // Stage 8.0 Markdown Resilience: if Telegram rejects Markdown syntax (HTTP 400), retry cleanly as plain text
+    const status = (err as { response?: { status?: number } })?.response?.status;
+    if (status === 400) {
+      try {
+        return await sendPayload(false);
+      } catch (plainErr) {
+        return {
+          mode: "LIVE_TELEGRAM",
+          sent: false,
+          telegramMessageId: null,
+          error: plainErr instanceof Error ? plainErr.message : "Telegram plain-text fallback failed"
+        };
+      }
+    }
     return {
       mode: "LIVE_TELEGRAM",
       sent: false,
@@ -248,6 +284,55 @@ export async function sendTelegramTextMessage(
       error: err instanceof Error ? err.message : "Telegram dispatch error"
     };
   }
+}
+
+export async function broadcastToExtraSubscribers(
+  text: string,
+  options: {
+    direction?: "LONG" | "SHORT";
+    tradeMode?: "INTRADAY" | "SWING" | "SPOT_1D";
+    replyMarkup?: Record<string, unknown>;
+    replyToMap?: Record<string, number>;
+  } = {}
+): Promise<Record<string, number>> {
+  const sentMap: Record<string, number> = {};
+  const ownerOnly = (process.env.OWNER_ONLY_MODE ?? env.OWNER_ONLY_MODE ?? "true").toLowerCase() !== "false";
+  if (ownerOnly || !isConfiguredSecret(env.TELEGRAM_BOT_TOKEN)) return sentMap;
+
+  const primaryChat = (env.TELEGRAM_CHANNEL_ID || "").trim();
+  const subs = getAllSubscribers();
+  for (const sub of subs) {
+    if (!sub.telegramUserId || sub.telegramUserId === primaryChat) continue;
+    if (sub.tier === "FREE") continue;
+    if (
+      options.direction &&
+      sub.directionFilter &&
+      sub.directionFilter !== "BOTH" &&
+      sub.directionFilter !== options.direction
+    ) {
+      continue;
+    }
+    if (
+      options.tradeMode &&
+      options.tradeMode !== "SPOT_1D" &&
+      sub.signalMode &&
+      sub.signalMode !== "HYBRID" &&
+      sub.signalMode !== options.tradeMode
+    ) {
+      continue;
+    }
+    const replyTo = options.replyToMap?.[sub.telegramUserId] ?? null;
+    const res = await sendTelegramTextMessage(
+      text,
+      replyTo,
+      options.replyMarkup,
+      sub.telegramUserId
+    ).catch(() => ({ sent: false, telegramMessageId: null }));
+    if (res.sent && res.telegramMessageId) {
+      sentMap[sub.telegramUserId] = res.telegramMessageId;
+    }
+  }
+  return sentMap;
 }
 
 export async function sendTelegramPdfReport(
@@ -383,12 +468,18 @@ export async function runExecutiveAgent(
         } catch {
           // Non-fatal
         }
+        const extraIds = await broadcastToExtraSubscribers(telegramMessage, {
+          direction: tech.direction === "SHORT" ? "SHORT" : "LONG",
+          tradeMode: critic.tradeMode ?? tech.tradeMode ?? "INTRADAY",
+          replyMarkup
+        });
         return {
           symbol: scout.symbol,
           mode: "LIVE_TELEGRAM",
           sent: true,
           telegramMessage,
           telegramMessageId: msgId,
+          recipientMessageIds: extraIds,
           chartAttached: true
         };
       }
@@ -398,6 +489,11 @@ export async function runExecutiveAgent(
   }
 
   const res = await sendTelegramTextMessage(telegramMessage, null, replyMarkup);
+  const extraIds = await broadcastToExtraSubscribers(telegramMessage, {
+    direction: tech.direction === "SHORT" ? "SHORT" : "LONG",
+    tradeMode: critic.tradeMode ?? tech.tradeMode ?? "INTRADAY",
+    replyMarkup
+  });
 
   return {
     symbol: scout.symbol,
@@ -405,6 +501,7 @@ export async function runExecutiveAgent(
     sent: res.sent,
     telegramMessage,
     telegramMessageId: res.telegramMessageId,
+    recipientMessageIds: extraIds,
     chartAttached: false,
     ...(res.error ? { error: res.error } : {})
   };

@@ -32,6 +32,10 @@ export function getFiveAgentsLiveStatus() {
       filteredOutCount: scoutSnap?.filteredOutCount ?? pipeSnap?.scoutSummary.filteredOutCount ?? 0,
       liquidEligibleCount:
         scoutSnap?.liquidEligibleCount ?? pipeSnap?.scoutSummary.liquidEligibleCount ?? 0,
+      deepScannedCount:
+        scoutSnap?.deepScannedCount ?? pipeSnap?.scoutSummary.deepScannedCount ?? 0,
+      prefilterPassedCount:
+        scoutSnap?.prefilterPassedCount ?? pipeSnap?.scoutSummary.prefilterPassedCount ?? 0,
       anomaliesDetected:
         scoutSnap?.anomaliesDetected ?? pipeSnap?.scoutSummary.anomaliesDetected ?? 0,
       lastDurationMs: scoutSnap?.durationMs ?? pipeSnap?.scoutSummary.durationMs ?? 0,
@@ -69,6 +73,7 @@ export function getFiveAgentsLiveStatus() {
         bidAskRatio: r.macroFlow.bidAskRatio,
         spreadPct: r.macroFlow.spreadPct,
         fundingRatePct: r.macroFlow.fundingRatePct ?? null,
+        openInterestChange1hPct: r.macroFlow.openInterestChange1hPct ?? null,
         fundamentalBadge: r.fundamental?.badgeUz ?? "✅ Sog'lom"
       }))
     },
@@ -80,11 +85,13 @@ export function getFiveAgentsLiveStatus() {
       rejectedCount: pipeSnap?.rejectedCount ?? 0,
       newsShieldActive: newsShield.active,
       newsShieldReason: newsShield.reason,
+      newsShieldSource: newsShield.source ?? "NONE",
       latestVerdicts: records.map((r) => ({
         symbol: r.scout.symbol,
         verdict: r.criticRisk.verdict,
         confidenceScore: r.criticRisk.confidenceScore,
         tradeMode: r.criticRisk.tradeMode ?? r.technician.tradeMode ?? "INTRADAY",
+        strategyType: r.criticRisk.strategyType ?? r.technician.setupType ?? "PULLBACK_RECLAIM",
         shortStars: r.criticRisk.longTermStars?.label ?? "⭐⭐⭐☆☆ (3/5)",
         longStars: r.criticRisk.longTermStars?.label ?? "⭐⭐⭐☆☆ (3/5)",
         reasons: r.criticRisk.reasons

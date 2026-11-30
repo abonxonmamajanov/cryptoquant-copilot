@@ -2,6 +2,12 @@ import fs from "fs";
 import path from "path";
 import { EvaluatedSignalRecord } from "./pipeline.service";
 import type { TradeMode } from "../agents/technician.agent";
+import {
+  getOptionalPrismaClient,
+  loadKvStateFromDb,
+  persistDualState,
+  registerDbHydrator
+} from "./persistence.service";
 
 export type DemoTradeStatus =
   | "OPEN"
@@ -113,47 +119,19 @@ function demoDirPctDiff(direction: "LONG" | "SHORT", entry: number, target: numb
     : ((target - entry) / entry) * 100;
 }
 
-// Lazy optional Prisma client for non-blocking PostgreSQL sync
-let prismaClientInstance: unknown = null;
-let prismaInitAttempted = false;
-
-function hasPostgresUrl(): boolean {
-  const url = String(process.env.DATABASE_URL || "").trim();
-  return url.startsWith("postgresql://") && !url.includes("USER:PASSWORD@HOST");
-}
-
-function getOptionalPrisma(): {
-  signal: { create: (args: unknown) => Promise<unknown> };
-} | null {
-  if (!hasPostgresUrl()) return null;
-  if (!prismaInitAttempted) {
-    prismaInitAttempted = true;
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const { PrismaClient } = require("@prisma/client") as { PrismaClient: new () => unknown };
-      prismaClientInstance = new PrismaClient();
-    } catch {
-      prismaClientInstance = null;
-    }
-  }
-  return prismaClientInstance as {
-    signal: { create: (args: unknown) => Promise<unknown> };
-  } | null;
-}
-
 function syncSignalToPostgresNonBlocking(
   trade: DemoTradeItem,
   status: "APPROVED" | "TP_HIT" | "SL_HIT" | "EXPIRED"
 ): void {
   try {
-    const prisma = getOptionalPrisma();
-    if (!prisma) return;
+    const prisma = getOptionalPrismaClient();
+    if (!prisma?.signal) return;
     prisma.signal
       .create({
         data: {
           symbol: trade.symbol,
           exchange: trade.exchange,
-          direction: trade.direction,
+          direction: trade.direction === "SHORT" ? "SHORT" : "LONG",
           status,
           entryPrice: trade.entryPrice,
           takeProfitPrice: trade.takeProfitPrice,
@@ -244,16 +222,18 @@ function loadStateFromDisk(): DemoPortfolioState {
 }
 
 function persistState(): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    portfolioState.updatedAt = new Date().toISOString();
-    fs.writeFileSync(STATE_FILE, JSON.stringify(portfolioState, null, 2), "utf-8");
-  } catch {
-    // Non-fatal on ephemeral filesystems
-  }
+  portfolioState.updatedAt = new Date().toISOString();
+  persistDualState("demo_portfolio", "demo_portfolio.json", portfolioState);
 }
+
+registerDbHydrator(async () => {
+  const remote = await loadKvStateFromDb<DemoPortfolioState>("demo_portfolio");
+  if (remote && typeof remote.currentBalanceUsd === "number") {
+    remote.openTrades = (remote.openTrades || []).map(normalizeLoadedTrade);
+    remote.closedTrades = (remote.closedTrades || []).map(normalizeLoadedTrade);
+    portfolioState = remote;
+  }
+});
 
 function classifySlPostMortem(trade: DemoTradeItem): string {
   if (trade.direction === "SHORT" && trade.entryRsi < 40) return "RSI pastdan sotilgan edi";

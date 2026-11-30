@@ -1,13 +1,23 @@
-import { fetchMexcTickers24h } from "./mexcClient.service";
-import { runScoutScan, ScoutCandidate, ScoutScanSnapshot } from "../agents/scout.agent";
+import { fetchMexcTickers24h, MexcTicker24h } from "./mexcClient.service";
+import {
+  runScoutScan,
+  ScoutCandidate,
+  ScoutScanOptions,
+  ScoutScanSnapshot
+} from "../agents/scout.agent";
 import {
   recomputeLevelsForMode,
   runTechnicianAgent,
   TechnicalAnalysisResult
 } from "../agents/technician.agent";
-import { runMacroFlowAgent, MacroFlowResult } from "../agents/macroFlow.agent";
+import {
+  getBtcMacroState,
+  runMacroFlowAgent,
+  MacroFlowResult
+} from "../agents/macroFlow.agent";
 import { runCriticRiskAgent, CriticRiskResult } from "../agents/criticRisk.agent";
 import {
+  broadcastToExtraSubscribers,
   ExecutiveDispatchResult,
   formatTp1BreakevenCard,
   formatTradeClosedCard,
@@ -20,7 +30,7 @@ import {
   recordSymbolStopLoss
 } from "./cooldown.service";
 import {
-  getCircuitBreakerStatus as getWallStreetCircuitBreakerStatus,
+  getUnifiedCircuitBreakerStatus,
   recordSignalOutcome as recordWallStreetOutcome
 } from "./circuitBreaker.service";
 import { OrderFlowReport, runOrderFlowAnalysis } from "./orderFlow.service";
@@ -38,7 +48,8 @@ import {
   SignalMode
 } from "./subscription.service";
 import {
-  evaluateTrackedSignals,
+  attachSlPostMortemToSignal,
+  evaluateTrackedSignalsWithWicks,
   getAtRiskActiveCount,
   getSignalTrackerSummary,
   hasActiveSignal,
@@ -48,6 +59,8 @@ import {
 import { evaluatePriceAlerts } from "./priceAlert.service";
 import { pushActivityLog } from "./activityLog.service";
 import { getActiveNewsShield } from "./newsShield.service";
+import { generateSlPostMortemAi } from "./aiAnalyst.service";
+import { getCurrentTradingSession } from "../utils/tradingSession";
 
 export interface EvaluatedSignalRecord {
   scout: ScoutCandidate;
@@ -74,6 +87,7 @@ export interface PipelineRunSnapshot {
   marketPulse: MarketPulseInfo;
   scoutSummary: Omit<ScoutScanSnapshot, "candidates">;
   evaluatedCount: number;
+  deepAnalyzedCount?: number;
   approvedCount: number;
   rejectedCount: number;
   tp1BreakevenThisRun: DemoTradeItem[];
@@ -84,21 +98,41 @@ export interface PipelineRunSnapshot {
   records: EvaluatedSignalRecord[];
 }
 
-const MAX_SYMBOLS_TO_EVALUATE = 8;
-const MAX_AT_RISK_ACTIVE_SIGNALS = 4; // Cap correlated open signals not yet at Breakeven
+export interface FastMonitorResult {
+  checkedAt: string;
+  durationMs: number;
+  tp1BreakevenThisRun: DemoTradeItem[];
+  closedTradesThisRun: DemoTradeItem[];
+  signalAlertsThisRun: SignalMilestoneAlert[];
+  triggeredPriceAlertsCount: number;
+  allTickers: MexcTicker24h[];
+}
+
+// Stage 8.0 Broad Funnel Limits:
+// - Up to 30 pre-filtered technical setups evaluated by Technician (0 extra API calls via Scout cache)
+// - Heavy 5-Agent stack (MacroFlow + OI + Fundamental + OrderFlow/Anti-Spoofing) ONLY runs on non-SKIP setups
+// - Max 2 top-ranked signals dispatched per 15m candle close to prevent correlated flooding
+const MAX_PREFILTER_TO_TECHNICIAN = 30;
+const MAX_DISPLAY_FALLBACK = 6;
+const MAX_DISPATCH_PER_CANDLE = 2;
+const MAX_AT_RISK_ACTIVE_SIGNALS = 4;
 const MAX_TOTAL_ACTIVE_SIGNALS = 6;
+
 let latestPipelineSnapshot: PipelineRunSnapshot | null = null;
 
 export function getLatestPipelineSnapshot(): PipelineRunSnapshot | null {
   return latestPipelineSnapshot;
 }
 
-export async function runFiveAgentPipeline(): Promise<{
-  scoutSnapshot: ScoutScanSnapshot;
-  pipelineSnapshot: PipelineRunSnapshot;
-}> {
+/**
+ * Stage 8.0 Fast 60-Second Monitor Loop:
+ * Uses 1 ticker call + 1m high/low wicks ONLY for open tracked signals (max 6) + Demo Portfolio + Price Alerts.
+ */
+export async function runFastMonitorCycle(
+  preloadedTickers?: MexcTicker24h[]
+): Promise<FastMonitorResult> {
   const started = Date.now();
-  const allTickers = await fetchMexcTickers24h();
+  const allTickers = preloadedTickers ?? (await fetchMexcTickers24h());
 
   const priceMap = new Map<string, number>();
   for (const ticker of allTickers) {
@@ -110,7 +144,7 @@ export async function runFiveAgentPipeline(): Promise<{
     pushActivityLog("NEWS", "ALERT", `Macro News Shield FAOL: ${newsShield.eventTitle || "USD News"}`);
   }
 
-  // 1a. Evaluate user's manually opened Demo Portfolio trades (TP1 60% + TP2/SL/Expiry)
+  // 1a. Evaluate user's manually opened Demo Portfolio trades
   const tp1BreakevenThisRun: DemoTradeItem[] = [];
   const closedTradesThisRun = evaluateOpenDemoTrades(priceMap, Date.now(), tp1BreakevenThisRun);
 
@@ -132,8 +166,8 @@ export async function runFiveAgentPipeline(): Promise<{
     await sendTelegramTextMessage(formatTradeClosedCard(closedTrade)).catch(() => {});
   }
 
-  // 1b. Evaluate ALL dispatched auto-signals in Signal Tracker
-  const signalAlertsThisRun = evaluateTrackedSignals(priceMap);
+  // 1b. Evaluate ALL dispatched auto-signals with 1m High/Low Wick Precision
+  const signalAlertsThisRun = await evaluateTrackedSignalsWithWicks(priceMap);
   for (const alert of signalAlertsThisRun) {
     const lvl = alert.eventType === "SL_HIT" ? "WARN" : "SUCCESS";
     pushActivityLog(
@@ -142,6 +176,7 @@ export async function runFiveAgentPipeline(): Promise<{
       `${alert.signal.symbol} (${alert.signal.direction}) → ${alert.eventType} (${alert.pnlPct >= 0 ? "+" : ""}${alert.pnlPct}%) @ ${alert.livePrice}`
     );
 
+    let alertMessage = alert.telegramText;
     if (alert.eventType === "SL_HIT") {
       const cb = recordSymbolStopLoss(alert.signal.symbol);
       if (cb.active && cb.reason) {
@@ -151,6 +186,25 @@ export async function runFiveAgentPipeline(): Promise<{
       if (wsCb.triggeredNow && wsCb.reasonUz) {
         pushActivityLog("CRITIC", "ALERT", wsCb.reasonUz);
         await sendTelegramTextMessage(wsCb.reasonUz).catch(() => {});
+      }
+
+      // Stage 8.0 Automatic AI SL Post-Mortem
+      try {
+        const btcMacro = await getBtcMacroState();
+        const pm = await generateSlPostMortemAi({
+          symbol: alert.signal.symbol,
+          direction: alert.signal.direction,
+          entryPrice: alert.signal.entryPrice,
+          stopLossPrice: alert.signal.stopLossPrice,
+          pnlPct: alert.pnlPct,
+          strategyType: alert.signal.strategyType,
+          btcChange1hPct: btcMacro.change1hPct,
+          sessionLabelUz: getCurrentTradingSession().labelUz
+        });
+        attachSlPostMortemToSignal(alert.signal.id, pm.text);
+        alertMessage = `${alert.telegramText}\n\n🔎 *AI Post-Mortem:* _${pm.text}_`;
+      } catch {
+        // Non-fatal
       }
     } else if (
       alert.eventType === "TP3_HIT" ||
@@ -163,7 +217,12 @@ export async function runFiveAgentPipeline(): Promise<{
       recordWallStreetOutcome("BE");
     }
 
-    await sendTelegramTextMessage(alert.telegramText, alert.replyToMessageId).catch(() => {});
+    await sendTelegramTextMessage(alertMessage, alert.replyToMessageId).catch(() => {});
+    if (alert.signal.recipientMessageIds && Object.keys(alert.signal.recipientMessageIds).length > 0) {
+      await broadcastToExtraSubscribers(alertMessage, {
+        replyToMap: alert.signal.recipientMessageIds
+      }).catch(() => {});
+    }
   }
 
   // 1c. Evaluate user's custom Price Alerts
@@ -177,38 +236,141 @@ export async function runFiveAgentPipeline(): Promise<{
     await sendTelegramTextMessage(pa.telegramText).catch(() => {});
   }
 
-  // 2. Run Scout Agent reusing the fetched 24h tickers
-  const scoutSnapshot = await runScoutScan(allTickers);
+  return {
+    checkedAt: new Date().toISOString(),
+    durationMs: Date.now() - started,
+    tp1BreakevenThisRun,
+    closedTradesThisRun,
+    signalAlertsThisRun,
+    triggeredPriceAlertsCount: triggeredPriceAlerts.length,
+    allTickers
+  };
+}
+
+function buildLightweightSkippedMacro(
+  symbol: string,
+  btcMacro: Awaited<ReturnType<typeof getBtcMacroState>>
+): MacroFlowResult {
+  return {
+    symbol,
+    btcChange1hPct: btcMacro.change1hPct,
+    btcTrend1h: btcMacro.trend1h,
+    btcTrend4h: btcMacro.trend4h,
+    btcAbove4hEma50: btcMacro.above4hEma50,
+    above4hEma50: true,
+    bidDepthUsd: 0,
+    askDepthUsd: 0,
+    bidAskRatio: 1,
+    spreadPct: 0,
+    regime: "NEUTRAL",
+    trend1h: "NEUTRAL",
+    trend4h: "NEUTRAL",
+    exchanges: ["MEXC"],
+    macroScore: 50,
+    summary: "15m texnik shart bajarilmadi — og'ir API tejaldi",
+    latencyMs: 0
+  };
+}
+
+export async function runFiveAgentPipeline(scoutOptions?: ScoutScanOptions): Promise<{
+  scoutSnapshot: ScoutScanSnapshot;
+  pipelineSnapshot: PipelineRunSnapshot;
+}> {
+  const started = Date.now();
+
+  // 1. Run fast monitor pass (1m wick TP/SL, Demo Portfolio, Price Alerts) and reuse tickers
+  const monitorRes = await runFastMonitorCycle();
+  const { allTickers, tp1BreakevenThisRun, closedTradesThisRun, signalAlertsThisRun } = monitorRes;
+
+  // 2. Broad TOP 250-300 + 20 Wildcard Scout Scan (1 lightweight 15m call per coin, cached for Technician)
+  const scoutSnapshot = await runScoutScan(allTickers, scoutOptions);
   pushActivityLog(
     "SCOUT",
     "INFO",
-    `Skanerlash tugadi: ${scoutSnapshot.liquidEligibleCount} ta likvid juftlik (>=$3M), ${scoutSnapshot.anomaliesDetected} ta sog'lom nomzod (${scoutSnapshot.durationMs}ms)`
+    `Keng voronka tugadi: ${scoutSnapshot.deepScannedCount} ta koin skanerlandi (${scoutSnapshot.prefilterPassedCount ?? 0} ta 15m nomzod, ${scoutSnapshot.durationMs}ms)`
   );
 
-  const topCandidates = scoutSnapshot.candidates.slice(0, MAX_SYMBOLS_TO_EVALUATE);
+  // Select all pre-filtered technical setups (up to 30), plus top 6 fallback candidates for telemetry visibility
+  const prefiltered = scoutSnapshot.candidates.filter((c) => c.techPrefilterPassed);
+  const evaluationPool: ScoutCandidate[] = [
+    ...prefiltered.slice(0, MAX_PREFILTER_TO_TECHNICIAN)
+  ];
+  const poolSet = new Set(evaluationPool.map((c) => c.symbol));
+  for (const c of scoutSnapshot.candidates) {
+    if (evaluationPool.length >= Math.max(MAX_DISPLAY_FALLBACK, prefiltered.length)) break;
+    if (!poolSet.has(c.symbol)) {
+      evaluationPool.push(c);
+      poolSet.add(c.symbol);
+    }
+  }
+
   const activeSignalMode = getActiveSignalMode();
   const activeDirectionFilter = getActiveDirectionFilter();
+  const btcMacroCached = await getBtcMacroState();
 
   const records: EvaluatedSignalRecord[] = [];
+  let deepAnalyzedCount = 0;
 
-  for (const candidate of topCandidates) {
-    const [rawTechnician, macroFlow, fundamental] = await Promise.all([
-      runTechnicianAgent(candidate),
+  // 3. Stage 8.0 Lazy Inverted Pyramid Execution:
+  //    Run Technician FIRST (0 extra API calls from Scout cache).
+  //    SKIP coins NEVER waste MacroFlow, Fundamental, or 2.5s Anti-Spoofing OrderFlow API calls!
+  for (const candidate of evaluationPool) {
+    const rawTechnician = await runTechnicianAgent(candidate);
+
+    if (rawTechnician.direction === "SKIP") {
+      // Only include up to MAX_DISPLAY_FALLBACK skipped records for Dashboard telemetry
+      if (records.length < MAX_DISPLAY_FALLBACK) {
+        const lightMacro = buildLightweightSkippedMacro(candidate.symbol, btcMacroCached);
+        const criticRisk = runCriticRiskAgent(candidate, rawTechnician, lightMacro);
+        records.push({
+          scout: candidate,
+          technician: rawTechnician,
+          macroFlow: lightMacro,
+          criticRisk,
+          executive: null
+        });
+      }
+      continue;
+    }
+
+    // Direction filter early skip before burning heavy Macro/OrderFlow/Anti-Spoofing calls
+    if (
+      activeDirectionFilter !== "BOTH" &&
+      activeDirectionFilter !== rawTechnician.direction
+    ) {
+      if (records.length < MAX_DISPLAY_FALLBACK + 4) {
+        const lightMacro = buildLightweightSkippedMacro(candidate.symbol, btcMacroCached);
+        const criticRisk = runCriticRiskAgent(candidate, rawTechnician, lightMacro);
+        criticRisk.verdict = "REJECT";
+        criticRisk.reasons = [
+          `Faol yo'nalish filtri ${activeDirectionFilter} — ${rawTechnician.direction} o'tkazib yuborildi`
+        ];
+        records.push({
+          scout: candidate,
+          technician: rawTechnician,
+          macroFlow: lightMacro,
+          criticRisk,
+          executive: null
+        });
+      }
+      continue;
+    }
+
+    deepAnalyzedCount++;
+
+    // Full heavy stack ONLY for real LONG / SHORT setups!
+    const [macroFlow, fundamental] = await Promise.all([
       runMacroFlowAgent(candidate.symbol),
       runFundamentalShield(candidate.symbol)
     ]);
 
     const isLiveSetup =
-      (rawTechnician.direction === "LONG" && rawTechnician.isPullbackReclaim !== false) ||
-      (rawTechnician.direction === "SHORT" && rawTechnician.isRallyRejection !== false);
-    const dirHint =
-      rawTechnician.direction === "SHORT"
-        ? "SHORT"
-        : rawTechnician.direction === "LONG"
-          ? "LONG"
-          : undefined;
+      (rawTechnician.direction === "LONG" &&
+        (rawTechnician.isPullbackReclaim !== false || rawTechnician.isCleanBreakout === true)) ||
+      (rawTechnician.direction === "SHORT" &&
+        (rawTechnician.isRallyRejection !== false || rawTechnician.isCleanBreakout === true));
+    const dirHint = rawTechnician.direction === "SHORT" ? "SHORT" : "LONG";
 
-    // Stage 6.2 Dual-Direction Order-Flow Engine
     const orderFlow = await runOrderFlowAnalysis(candidate.symbol, isLiveSetup, dirHint);
 
     const criticRisk = runCriticRiskAgent(
@@ -219,7 +381,6 @@ export async function runFiveAgentPipeline(): Promise<{
       orderFlow
     );
 
-    // Stage 6.2 Strict Mode Synchronization + Ask/Bid Wall Snapping
     const finalTradeMode = criticRisk.tradeMode ?? rawTechnician.tradeMode ?? "INTRADAY";
     const targetWall = orderFlow.degraded
       ? null
@@ -231,12 +392,12 @@ export async function runFiveAgentPipeline(): Promise<{
     pushActivityLog(
       "TECHNICIAN",
       "INFO",
-      `${candidate.symbol} [${technician.direction}]: RSI ${technician.rsi14}, ADX ${technician.adx14}${technician.isChoppyMarket ? " [CHOP]" : ""}, R:R 1:${technician.riskRewardRatio}, rejim ${finalTradeMode}`
+      `${candidate.symbol} [${technician.direction}/${criticRisk.strategyType ?? "SETUP"}]: RSI ${technician.rsi14}, ADX ${technician.adx14}, R:R 1:${technician.riskRewardRatio}, rejim ${finalTradeMode}`
     );
     pushActivityLog(
       "MACRO",
       macroFlow.regime === "BEARISH" || orderFlow.isSpoofingDetected ? "WARN" : "INFO",
-      `${candidate.symbol}: 1H/4H ${macroFlow.trend1h}/${macroFlow.trend4h}, BTC ${macroFlow.btcChange1hPct >= 0 ? "+" : ""}${macroFlow.btcChange1hPct}% (${macroFlow.btcTrend1h ?? "—"}/${macroFlow.btcTrend4h ?? "—"}), OBI ${orderFlow.weightedObiRatio}x | Taker ${orderFlow.takerBuyPct}%${orderFlow.isSpoofingDetected ? " [SPOOFING!]" : ""}`
+      `${candidate.symbol}: 1H/4H ${macroFlow.trend1h}/${macroFlow.trend4h}, BTC ${macroFlow.btcChange1hPct >= 0 ? "+" : ""}${macroFlow.btcChange1hPct}%, OBI ${orderFlow.weightedObiRatio}x | Taker ${orderFlow.takerBuyPct}%${typeof macroFlow.openInterestChange1hPct === "number" ? ` | OI ${macroFlow.openInterestChange1hPct >= 0 ? "+" : ""}${macroFlow.openInterestChange1hPct}%` : ""}${orderFlow.isSpoofingDetected ? " [SPOOFING!]" : ""}`
     );
     pushActivityLog(
       "CRITIC",
@@ -244,73 +405,97 @@ export async function runFiveAgentPipeline(): Promise<{
       `${candidate.symbol} (${technician.direction}): ${criticRisk.verdict} (${criticRisk.confidenceScore}/100) ${criticRisk.longTermStars?.label ?? ""} | Hajm ${criticRisk.suggestedSizeMultiplier.toFixed(1)}x`
     );
 
-    let executive: ExecutiveDispatchResult | null = null;
-    const record: EvaluatedSignalRecord = {
+    records.push({
       scout: candidate,
       technician,
       macroFlow,
       fundamental,
       orderFlow,
       criticRisk,
-      executive
-    };
+      executive: null
+    });
+  }
 
-    if (criticRisk.verdict === "APPROVE") {
-      const modeAllowed =
-        activeSignalMode === "HYBRID" || activeSignalMode === finalTradeMode;
-      const directionAllowed =
-        activeDirectionFilter === "BOTH" || activeDirectionFilter === technician.direction;
-      const trackerNow = getSignalTrackerSummary();
-      const atRiskCount = getAtRiskActiveCount();
-      const guard = getDispatchGuardStatus(candidate.symbol);
-      const wsCb = getWallStreetCircuitBreakerStatus();
+  // 4. Rank APPROVED setups by confidenceScore (and stars) and dispatch Top 1–2 per candle
+  const approvedRecords = records
+    .filter((r) => r.criticRisk.verdict === "APPROVE")
+    .sort((a, b) => {
+      const scoreDiff = b.criticRisk.confidenceScore - a.criticRisk.confidenceScore;
+      if (scoreDiff !== 0) return scoreDiff;
+      return (b.criticRisk.longTermStars?.count ?? 0) - (a.criticRisk.longTermStars?.count ?? 0);
+    });
 
-      if (wsCb.active) {
-        criticRisk.reasons.push(
-          wsCb.reasonUz || "Wall Street Circuit Breaker faol — yangi signallar pauzada"
-        );
-      } else if (!directionAllowed) {
-        criticRisk.reasons.push(
-          `Faol yo'nalish filtri ${activeDirectionFilter} — ${technician.direction} signali o'tkazib yuborildi`
-        );
-      } else if (!modeAllowed) {
-        criticRisk.reasons.push(`Faol rejim ${activeSignalMode} — ${finalTradeMode} signali o'tkazib yuborildi`);
-      } else if (hasActiveSignal(candidate.symbol)) {
-        criticRisk.reasons.push("Ushbu juftlikda faol signal allaqachon ochiq — dublikat bloklandi");
-      } else if (atRiskCount >= MAX_AT_RISK_ACTIVE_SIGNALS || trackerNow.activeCount >= MAX_TOTAL_ACTIVE_SIGNALS) {
-        criticRisk.reasons.push(
-          `Portfel risk limiti to'lgan (${atRiskCount}/${MAX_AT_RISK_ACTIVE_SIGNALS} risk ostida, ${trackerNow.activeCount}/${MAX_TOTAL_ACTIVE_SIGNALS} jami faol)`
-        );
-      } else if (!guard.allowed) {
-        criticRisk.reasons.push(guard.reason || "Cooldown / Circuit Breaker faol — yuborilmadi");
-      } else {
-        executive = await runExecutiveAgent(
-          candidate,
-          technician,
-          macroFlow,
-          criticRisk,
-          fundamental,
-          orderFlow
-        );
-        record.executive = executive;
-        markSignalDispatched(candidate.symbol);
-        registerDispatchedSignal(record, executive.telegramMessageId);
-        pushActivityLog(
-          "EXECUTIVE",
-          "SUCCESS",
-          `Signal yuborildi: ${candidate.symbol} (${technician.direction === "SHORT" ? "SHORT 1x" : "LONG"} • ${finalTradeMode}) | Entry ${technician.entryPrice} | SL ${technician.stopLossPrice} | msgId=${executive.telegramMessageId ?? "DRY"}`
-        );
-      }
+  let dispatchedThisCandle = 0;
+  for (const record of approvedRecords) {
+    const { scout: candidate, technician, macroFlow, fundamental, orderFlow, criticRisk } = record;
+    const finalTradeMode = criticRisk.tradeMode ?? technician.tradeMode ?? "INTRADAY";
+    const modeAllowed = activeSignalMode === "HYBRID" || activeSignalMode === finalTradeMode;
+    const directionAllowed =
+      activeDirectionFilter === "BOTH" || activeDirectionFilter === technician.direction;
+    const trackerNow = getSignalTrackerSummary();
+    const atRiskCount = getAtRiskActiveCount();
+    const guard = getDispatchGuardStatus(candidate.symbol);
+    const unifiedCb = getUnifiedCircuitBreakerStatus();
+
+    if (unifiedCb.active) {
+      criticRisk.reasons.push(
+        unifiedCb.reasonUz || "Circuit Breaker faol — yangi signallar pauzada"
+      );
+    } else if (dispatchedThisCandle >= MAX_DISPATCH_PER_CANDLE) {
+      criticRisk.reasons.push(
+        `Bitta 15m shamda maksimal ${MAX_DISPATCH_PER_CANDLE} ta eng kuchli signal yuboriladi — korrelyatsiya himoyasi`
+      );
+    } else if (!directionAllowed) {
+      criticRisk.reasons.push(
+        `Faol yo'nalish filtri ${activeDirectionFilter} — ${technician.direction} signali o'tkazib yuborildi`
+      );
+    } else if (!modeAllowed) {
+      criticRisk.reasons.push(`Faol rejim ${activeSignalMode} — ${finalTradeMode} signali o'tkazib yuborildi`);
+    } else if (hasActiveSignal(candidate.symbol)) {
+      criticRisk.reasons.push("Ushbu juftlikda faol signal allaqachon ochiq — dublikat bloklandi");
+    } else if (
+      atRiskCount >= MAX_AT_RISK_ACTIVE_SIGNALS ||
+      trackerNow.activeCount >= MAX_TOTAL_ACTIVE_SIGNALS
+    ) {
+      criticRisk.reasons.push(
+        `Portfel risk limiti to'lgan (${atRiskCount}/${MAX_AT_RISK_ACTIVE_SIGNALS} risk ostida, ${trackerNow.activeCount}/${MAX_TOTAL_ACTIVE_SIGNALS} jami faol)`
+      );
+    } else if (!guard.allowed) {
+      criticRisk.reasons.push(guard.reason || "Cooldown / Circuit Breaker faol — yuborilmadi");
+    } else {
+      const executive = await runExecutiveAgent(
+        candidate,
+        technician,
+        macroFlow,
+        criticRisk,
+        fundamental,
+        orderFlow
+      );
+      record.executive = executive;
+      dispatchedThisCandle++;
+      markSignalDispatched(candidate.symbol);
+      registerDispatchedSignal(
+        record,
+        executive.telegramMessageId,
+        executive.recipientMessageIds
+      );
+      pushActivityLog(
+        "EXECUTIVE",
+        "SUCCESS",
+        `Signal yuborildi: ${candidate.symbol} (${technician.direction === "SHORT" ? "SHORT 1x" : "LONG"} • ${criticRisk.strategyType ?? finalTradeMode}) | Entry ${technician.entryPrice} | SL ${technician.stopLossPrice} | msgId=${executive.telegramMessageId ?? "DRY"}`
+      );
     }
-
-    records.push(record);
   }
 
   const longCandidates = records.filter(
-    (r) => r.technician.direction === "LONG" || (r.technician.ema9 > r.technician.ema21 && r.macroFlow.trend1h === "BULLISH")
+    (r) =>
+      r.technician.direction === "LONG" ||
+      (r.technician.ema9 > r.technician.ema21 && r.macroFlow.trend1h === "BULLISH")
   ).length;
   const shortCandidates = records.filter(
-    (r) => r.technician.direction === "SHORT" || (r.technician.ema9 < r.technician.ema21 && r.macroFlow.trend1h === "BEARISH")
+    (r) =>
+      r.technician.direction === "SHORT" ||
+      (r.technician.ema9 < r.technician.ema21 && r.macroFlow.trend1h === "BEARISH")
   ).length;
   const neutralCandidates = Math.max(0, records.length - longCandidates - shortCandidates);
   const biasUz =
@@ -321,7 +506,7 @@ export async function runFiveAgentPipeline(): Promise<{
         : `⚖️ Muvozanatli (${longCandidates} LONG / ${shortCandidates} SHORT)`;
 
   const { candidates: _omit, ...scoutSummary } = scoutSnapshot;
-  const approvedCount = records.filter((r) => r.criticRisk.verdict === "APPROVE").length;
+  const approvedCount = approvedRecords.length;
   const rejectedCount = records.length - approvedCount;
 
   const pipelineSnapshot: PipelineRunSnapshot = {
@@ -337,6 +522,7 @@ export async function runFiveAgentPipeline(): Promise<{
     },
     scoutSummary,
     evaluatedCount: records.length,
+    deepAnalyzedCount,
     approvedCount,
     rejectedCount,
     tp1BreakevenThisRun,

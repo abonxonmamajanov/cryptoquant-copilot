@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import { loadKvStateFromDb, persistDualState, registerDbHydrator } from "./persistence.service";
 
 export type PlanTier = "FREE" | "PRO" | "VIP";
 export type RiskProfile = "CONSERVATIVE" | "MODERATE" | "AGGRESSIVE";
@@ -122,38 +123,43 @@ function loadSettings(): { signalMode: SignalMode; directionFilter: DirectionFil
 }
 
 function saveSubscribers(): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(SUBS_FILE, JSON.stringify(subscribers, null, 2), "utf-8");
-  } catch {
-    // Non-fatal
-  }
+  persistDualState("subscriptions", "subscriptions.json", subscribers);
 }
 
 function saveSettings(): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(
-      SETTINGS_FILE,
-      JSON.stringify(
-        {
-          signalMode: activeSignalMode,
-          directionFilter: activeDirectionFilter,
-          updatedAt: new Date().toISOString()
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-  } catch {
-    // Non-fatal
-  }
+  persistDualState("settings", "settings.json", {
+    signalMode: activeSignalMode,
+    directionFilter: activeDirectionFilter,
+    updatedAt: new Date().toISOString()
+  });
 }
+
+registerDbHydrator(async () => {
+  const remoteSubs = await loadKvStateFromDb<Record<string, SubscriberRecord>>("subscriptions");
+  if (remoteSubs && typeof remoteSubs === "object") {
+    subscribers = remoteSubs;
+  }
+  const remoteSettings = await loadKvStateFromDb<{
+    signalMode?: SignalMode;
+    directionFilter?: DirectionFilter;
+  }>("settings");
+  if (remoteSettings) {
+    if (
+      remoteSettings.signalMode === "HYBRID" ||
+      remoteSettings.signalMode === "INTRADAY" ||
+      remoteSettings.signalMode === "SWING"
+    ) {
+      activeSignalMode = remoteSettings.signalMode;
+    }
+    if (
+      remoteSettings.directionFilter === "BOTH" ||
+      remoteSettings.directionFilter === "LONG" ||
+      remoteSettings.directionFilter === "SHORT"
+    ) {
+      activeDirectionFilter = remoteSettings.directionFilter;
+    }
+  }
+});
 
 export function getActiveSignalMode(): SignalMode {
   return activeSignalMode;
@@ -237,6 +243,10 @@ export function updateSubscriberRisk(telegramUserId: string, riskProfile: RiskPr
 
 export function getSubscriberCount(): number {
   return Object.keys(subscribers).length;
+}
+
+export function getAllSubscribers(): SubscriberRecord[] {
+  return Object.values(subscribers);
 }
 
 export function resetSubscribersForTest(): void {

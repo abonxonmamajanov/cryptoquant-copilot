@@ -1,7 +1,16 @@
 export interface ActivityLogEntry {
   id: string;
   ts: string;
-  agent: "SCOUT" | "TECHNICIAN" | "MACRO" | "CRITIC" | "EXECUTIVE" | "TRACKER" | "ALERT" | "NEWS";
+  agent:
+    | "SCOUT"
+    | "TECHNICIAN"
+    | "MACRO"
+    | "CRITIC"
+    | "EXECUTIVE"
+    | "TRACKER"
+    | "ALERT"
+    | "NEWS"
+    | "SPOT_1D";
   level: "INFO" | "SUCCESS" | "WARN" | "ALERT";
   message: string;
 }

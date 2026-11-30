@@ -49,11 +49,43 @@ import {
 import { generate15mChartPng } from "./services/chartGenerator.service";
 import { buildTradingViewMexcUrl } from "./utils/exchangeLinks";
 import { getFiveAgentsLiveStatus } from "./services/agentTelemetry.service";
-import { get24hSignalReport, getSignalTrackerSummary } from "./services/signalTracker.service";
-import { getActiveNewsShield } from "./services/newsShield.service";
+import {
+  get24hSignalReport,
+  getSignalTrackerSummary,
+  getWeeklySignalReport
+} from "./services/signalTracker.service";
+import {
+  getActiveNewsShield,
+  getUpcomingHighImpactNews,
+  startMacroNewsCalendarScheduler,
+  stopMacroNewsCalendarScheduler
+} from "./services/newsShield.service";
 import { getRecentActivityLogs, pushActivityLog } from "./services/activityLog.service";
 import { addPriceAlert, listPriceAlerts, removePriceAlert } from "./services/priceAlert.service";
-import { getCircuitBreakerStatus as getWallStreetCircuitBreakerStatus } from "./services/circuitBreaker.service";
+import {
+  getCircuitBreakerStatus as getWallStreetCircuitBreakerStatus,
+  getUnifiedCircuitBreakerStatus
+} from "./services/circuitBreaker.service";
+import {
+  disconnectPersistence,
+  getPersistenceStatus,
+  hydrateAllStateFromDb
+} from "./services/persistence.service";
+import { isGeminiConfigured } from "./services/aiAnalyst.service";
+import { getLatestSpot1dSnapshot } from "./services/spot1d.service";
+import {
+  getSpot1dSchedulerStats,
+  startSpot1dScheduler,
+  stopSpot1dScheduler,
+  triggerSpot1dScanNow
+} from "./services/spot1dScheduler.service";
+import {
+  fetchNyMacroSnapshot,
+  getLatestNyMacroSnapshot,
+  isNyMacroEnabled,
+  startNyMacroScheduler,
+  stopNyMacroScheduler
+} from "./services/nyMacro.service";
 import {
   analyzeRwaStock,
   getLatestRwaSnapshot,
@@ -112,15 +144,28 @@ app.get("/health", (_req, res) => {
   const portfolio = getDemoPortfolioSummary();
   const tracker = getSignalTrackerSummary();
   const wallStreetCircuitBreaker = getWallStreetCircuitBreakerStatus();
+  const unifiedCircuitBreaker = getUnifiedCircuitBreakerStatus();
   res.status(200).json({
     service: "cryptoquant-copilot",
     stage: "stage-6.2-dual-direction-1x-short",
+    stage8: "stage-8.0-production-quant-engine",
     status: "ok",
     activeDirectionFilter: getActiveDirectionFilter(),
     telegramBotRunning: isTelegramBotRunning(),
     subscribersCount: getSubscriberCount(),
+    persistence: getPersistenceStatus(),
+    aiAnalyst: {
+      geminiConfigured: isGeminiConfigured(),
+      model: env.GEMINI_MODEL
+    },
     scheduler: getSchedulerStats(),
     wallStreetCircuitBreaker,
+    unifiedCircuitBreaker,
+    spot1dModule: getSpot1dSchedulerStats(),
+    nyMacroModule: {
+      enabled: isNyMacroEnabled(),
+      lastFetchedAt: getLatestNyMacroSnapshot()?.fetchedAt ?? null
+    },
     rwaModule: {
       stage: "stage-7.0-rwa-stocks",
       ...getRwaSchedulerStats(),
@@ -140,7 +185,7 @@ app.get("/health", (_req, res) => {
       accuracyPct: tracker.accuracyPct,
       totalNetPnlPct: tracker.totalNetPnlPct,
       profitFactor: tracker.profitFactor,
-      circuitBreakerActive: tracker.circuitBreaker.active || wallStreetCircuitBreaker.active
+      circuitBreakerActive: unifiedCircuitBreaker.active
     },
     portfolio: {
       currentBalanceUsd: portfolio.currentBalanceUsd,
@@ -208,6 +253,42 @@ app.get("/api/signals/report24h", (_req, res) => {
   res.status(200).json(get24hSignalReport());
 });
 
+app.get("/api/signals/weekly", (_req, res) => {
+  res.status(200).json(getWeeklySignalReport());
+});
+
+app.get("/api/spot1d/latest", async (req, res) => {
+  try {
+    let snapshot = getLatestSpot1dSnapshot();
+    if (String(req.query.refresh || "") === "1" || !snapshot) {
+      snapshot = await triggerSpot1dScanNow(false);
+    }
+    res.status(200).json({
+      ok: true,
+      scheduler: getSpot1dSchedulerStats(),
+      snapshot
+    });
+  } catch {
+    res.status(500).json({ ok: false, error: "1D Spot skaner ma'lumotini olishda xatolik." });
+  }
+});
+
+app.get("/api/macro/ny", async (req, res) => {
+  try {
+    let snapshot = getLatestNyMacroSnapshot();
+    if (String(req.query.refresh || "") === "1" || !snapshot) {
+      snapshot = await fetchNyMacroSnapshot("API Makro Tahlil");
+    }
+    res.status(200).json({
+      ok: true,
+      enabled: isNyMacroEnabled(),
+      snapshot
+    });
+  } catch {
+    res.status(500).json({ ok: false, error: "NY Makro ma'lumotini olishda xatolik." });
+  }
+});
+
 app.get("/api/alerts", (_req, res) => {
   res.status(200).json({ alerts: listPriceAlerts() });
 });
@@ -259,7 +340,10 @@ app.delete("/api/alerts/:id", (req, res) => {
 });
 
 app.get("/api/macro/news", (_req, res) => {
-  res.status(200).json(getActiveNewsShield());
+  res.status(200).json({
+    ...getActiveNewsShield(),
+    upcomingEvents: getUpcomingHighImpactNews()
+  });
 });
 
 app.get("/api/backtest", async (req, res) => {
@@ -571,11 +655,18 @@ app.use(safeErrorHandler);
 
 if (require.main === module) {
   const server = app.listen(env.PORT, () => {
-    console.log(`[CryptoQuant-Copilot] Stage 7.0 (Stage 6.2 Crypto Core + Isolated RWA Stocks) running on port ${env.PORT}`);
-    startScoutScheduler(60_000);
-    startRwaScheduler(300_000);
-    startDailyReportScheduler();
-    startTelegramBot();
+    console.log(
+      `[CryptoQuant-Copilot] Stage 8.0 (TOP-300 Broad Funnel + Breakout + 1D Spot + NY Macro + Auto News Shield + RWA) running on port ${env.PORT}`
+    );
+    void hydrateAllStateFromDb().finally(() => {
+      startMacroNewsCalendarScheduler();
+      startScoutScheduler(60_000);
+      startSpot1dScheduler(30 * 60 * 1000);
+      startRwaScheduler(300_000);
+      startNyMacroScheduler();
+      startDailyReportScheduler();
+      startTelegramBot();
+    });
   });
 
   let shuttingDown = false;
@@ -585,7 +676,10 @@ if (require.main === module) {
     console.log(`[CryptoQuant-Copilot] Received ${signal}, shutting down cleanly...`);
 
     stopScoutScheduler();
+    stopSpot1dScheduler();
     stopRwaScheduler();
+    stopNyMacroScheduler();
+    stopMacroNewsCalendarScheduler();
     stopDailyReportScheduler();
 
     try {
@@ -593,6 +687,8 @@ if (require.main === module) {
     } catch (err) {
       console.error("[Telegram Bot] Error during stop:", err instanceof Error ? err.message : err);
     }
+
+    await disconnectPersistence();
 
     const forceExitTimer = setTimeout(() => process.exit(0), 5000);
     forceExitTimer.unref();

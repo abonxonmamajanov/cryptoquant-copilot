@@ -1,5 +1,7 @@
 import fs from "fs";
 import path from "path";
+import { getCircuitBreakerStatus as getRollingSlCircuitBreakerStatus } from "./cooldown.service";
+import { loadKvStateFromDb, persistDualState, registerDbHydrator } from "./persistence.service";
 
 export type CircuitBreakerOutcome = "WIN" | "BE" | "SL";
 
@@ -70,13 +72,72 @@ function loadState(): PersistedCircuitBreakerState {
 }
 
 function saveState(): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    state.updatedAt = new Date().toISOString();
-    fs.writeFileSync(CB_FILE, JSON.stringify(state, null, 2), "utf-8");
-  } catch {
-    // Non-fatal on ephemeral filesystems
+  state.updatedAt = new Date().toISOString();
+  persistDualState("circuit_breaker", "circuit_breaker.json", state);
+}
+
+registerDbHydrator(async () => {
+  const remote = await loadKvStateFromDb<Partial<PersistedCircuitBreakerState>>("circuit_breaker");
+  if (remote && typeof remote === "object") {
+    state = {
+      consecutiveLosses:
+        typeof remote.consecutiveLosses === "number" && Number.isFinite(remote.consecutiveLosses)
+          ? Math.max(0, Math.floor(remote.consecutiveLosses))
+          : 0,
+      pausedUntilMs:
+        typeof remote.pausedUntilMs === "number" && Number.isFinite(remote.pausedUntilMs)
+          ? remote.pausedUntilMs
+          : 0,
+      totalTriggers:
+        typeof remote.totalTriggers === "number" && Number.isFinite(remote.totalTriggers)
+          ? remote.totalTriggers
+          : 0,
+      updatedAt: String(remote.updatedAt ?? new Date().toISOString())
+    };
   }
+});
+
+export interface UnifiedCircuitBreakerStatus {
+  active: boolean;
+  source: "CONSECUTIVE_SL" | "ROLLING_2H_SL" | "BOTH" | "NONE";
+  consecutiveLosses: number;
+  rolling2hSlCount: number;
+  remainingMin: number;
+  pausedUntil: string | null;
+  reasonUz: string | null;
+}
+
+export function getUnifiedCircuitBreakerStatus(now = Date.now()): UnifiedCircuitBreakerStatus {
+  const ws = getCircuitBreakerStatus(now);
+  const rolling = getRollingSlCircuitBreakerStatus(now);
+  const active = ws.active || rolling.active;
+  const source: UnifiedCircuitBreakerStatus["source"] =
+    ws.active && rolling.active
+      ? "BOTH"
+      : ws.active
+        ? "CONSECUTIVE_SL"
+        : rolling.active
+          ? "ROLLING_2H_SL"
+          : "NONE";
+  const rollingMin = rolling.active ? Math.ceil(rolling.remainingSec / 60) : 0;
+  const remainingMin = Math.max(ws.remainingMin, rollingMin);
+  const pausedUntil =
+    ws.pausedUntil && rolling.pausedUntil
+      ? new Date(ws.pausedUntil).getTime() >= new Date(rolling.pausedUntil).getTime()
+        ? ws.pausedUntil
+        : rolling.pausedUntil
+      : ws.pausedUntil || rolling.pausedUntil || null;
+  const reasonUz = ws.reasonUz || rolling.reason || null;
+
+  return {
+    active,
+    source,
+    consecutiveLosses: ws.consecutiveLosses,
+    rolling2hSlCount: rolling.recentSlCount,
+    remainingMin,
+    pausedUntil,
+    reasonUz
+  };
 }
 
 export function getCircuitBreakerStatus(now = Date.now()): WallStreetCircuitBreakerStatus {

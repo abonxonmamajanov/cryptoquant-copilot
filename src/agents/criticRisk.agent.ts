@@ -11,12 +11,14 @@ export interface StarRatingInfo {
 }
 
 export type ConvictionSizeMultiplier = 0.5 | 1.0 | 1.5;
+export type SignalStrategyType = "PULLBACK_RECLAIM" | "RALLY_REJECTION" | "CLEAN_BREAKOUT" | "SPOT_1D";
 
 export interface CriticRiskResult {
   symbol: string;
   direction: SignalDirection;
   verdict: "APPROVE" | "REJECT";
   tradeMode?: TradeMode;
+  strategyType?: SignalStrategyType;
   confidenceScore: number;
   longTermStars?: StarRatingInfo;
   suggestedSizeMultiplier: ConvictionSizeMultiplier;
@@ -73,23 +75,30 @@ export function runCriticRiskAgent(
         : null;
 
   // =========================================================================
-  // BRANCH A: STAGE 6.2 STRICT 1x SHORT (ANTI-SQUEEZE) EVALUATION
+  // BRANCH A: STAGE 6.2/8.0 STRICT 1x SHORT (ANTI-SQUEEZE) EVALUATION
   // =========================================================================
   if (tech.direction === "SHORT") {
+    const isBreakoutShort = Boolean(tech.isCleanBreakout);
+    const strategyType: SignalStrategyType = isBreakoutShort ? "CLEAN_BREAKOUT" : "RALLY_REJECTION";
+    const oiChange1h =
+      typeof macro.openInterestChange1hPct === "number" ? macro.openInterestChange1hPct : null;
+
     if (tech.riskRewardRatio < 2.0) {
       rejectReasons.push(`Risk/Foyda nisbati past (1:${tech.riskRewardRatio} < 1:2.0)`);
     }
-    if (tech.rsi14 < 40 || tech.rsi14 > 58) {
+    const minShortRsi = isBreakoutShort ? 32 : 40;
+    if (tech.rsi14 < minShortRsi || tech.rsi14 > 58) {
       rejectReasons.push(
-        `SHORT uchun RSI xavfli zonada (${tech.rsi14}, talab: 40–58 — tubdan sotish taqiqlangan)`
+        `SHORT uchun RSI xavfli zonada (${tech.rsi14}, talab: ${minShortRsi}–58 — tubdan sotish taqiqlangan)`
       );
     }
     if (typeof tech.adx14 === "number" && tech.adx14 < 20) {
       rejectReasons.push("Bozor yonlama/tinch (ADX < 20) — sovuqqon kutish rejimi");
     }
-    if (scout.volumeSpikeRatio15m < 1.0) {
+    const minShortVol = isBreakoutShort ? 1.5 : 1.0;
+    if (scout.volumeSpikeRatio15m < minShortVol) {
       rejectReasons.push(
-        `15m savdo hajmi past (${scout.volumeSpikeRatio15m}x < 1.0x) — bo'sh likvidlikda SHORT bloklandi`
+        `15m savdo hajmi past (${scout.volumeSpikeRatio15m}x < ${minShortVol.toFixed(1)}x) — bo'sh likvidlikda SHORT bloklandi`
       );
     }
     if (fundamental?.hardBlockReason) {
@@ -133,13 +142,24 @@ export function runCriticRiskAgent(
         `Kechki vahima tushishini quvish (24s ${scout.priceChange24hPct}%) — keskin sakrash xavfi`
       );
     }
-    if (stretchBelowEma21Pct > 2.5) {
+    const maxShortStretch = isBreakoutShort ? 3.0 : 2.5;
+    if (stretchBelowEma21Pct > maxShortStretch) {
       rejectReasons.push(
-        `Narx EMA21 dan -${stretchBelowEma21Pct.toFixed(1)}% cho'zilgan (>2.5%) — tepaga qaytish kutiladi`
+        `Narx EMA21 dan -${stretchBelowEma21Pct.toFixed(1)}% cho'zilgan (>${maxShortStretch}%) — tepaga qaytish kutiladi`
       );
     }
-    if (tech.isRallyRejection === false) {
+    if (!isBreakoutShort && tech.isRallyRejection === false) {
       rejectReasons.push("EMA9/21 rally-rejection tasdig'i yo'q — qizil shamni quvish bloklandi");
+    }
+    if (
+      oiChange1h !== null &&
+      oiChange1h >= 6.0 &&
+      typeof fundingPct === "number" &&
+      fundingPct <= -0.025
+    ) {
+      rejectReasons.push(
+        `Open Interest (+${oiChange1h}%) va manfiy Funding (${fundingPct}%) keskin oshdi — Short Squeeze xavfi`
+      );
     }
     if (macro.bidAskRatio > 1.45) {
       rejectReasons.push(`Kuchli xaridor devori (Bid/Ask ${macro.bidAskRatio}x > 1.45x)`);
@@ -203,6 +223,16 @@ export function runCriticRiskAgent(
       }
     }
 
+    let oiAdjust = 0;
+    if (oiChange1h !== null) {
+      if (oiChange1h >= 2.0 && (fundingPct === null || fundingPct > -0.015)) {
+        oiAdjust = 3;
+      } else if (oiChange1h <= -3.5) {
+        softWarnings.push(`Open Interest pasaymoqda (${oiChange1h}%) — pozitsiyalar yopilmoqda`);
+        oiAdjust = -2;
+      }
+    }
+
     const shortMacroScore = computeShortMacroScore(macro);
     const fundamentalBoost = fundamental ? fundamental.fundamentalScore * 0.1 : 8;
     const confidenceScore = Math.max(
@@ -214,7 +244,8 @@ export function runCriticRiskAgent(
             tech.techScore * 0.44 +
             shortMacroScore * 0.26 +
             fundamentalBoost +
-            orderFlowAdjust -
+            orderFlowAdjust +
+            oiAdjust -
             Math.min(starPenalty * 2, 8)
         )
       )
@@ -269,6 +300,7 @@ export function runCriticRiskAgent(
       direction: "SHORT",
       verdict,
       tradeMode,
+      strategyType,
       confidenceScore,
       longTermStars,
       suggestedSizeMultiplier,
@@ -279,8 +311,12 @@ export function runCriticRiskAgent(
   }
 
   // =========================================================================
-  // BRANCH B: STAGE 6.1/6.2 PRECISION LONG EVALUATION
+  // BRANCH B: STAGE 6.1/6.2/8.0 PRECISION LONG EVALUATION (Pullback OR Breakout)
   // =========================================================================
+  const isBreakoutLong = Boolean(tech.isCleanBreakout);
+  const longStrategyType: SignalStrategyType = isBreakoutLong ? "CLEAN_BREAKOUT" : "PULLBACK_RECLAIM";
+  const longOiChange1h =
+    typeof macro.openInterestChange1hPct === "number" ? macro.openInterestChange1hPct : null;
   if (tech.direction !== "LONG") {
     rejectReasons.push("Technician Agent aniq LONG yoki 1x SHORT tuzilmasini tasdiqlamadi");
   }
@@ -337,20 +373,23 @@ export function runCriticRiskAgent(
       `Kechki FOMO quvish (24s +${scout.priceChange24hPct}%, RSI ${tech.rsi14}) — rad etildi`
     );
   }
-  if (tech.rsi14 > 60 || tech.rsi14 < 42) {
-    rejectReasons.push(`RSI aniq kirish zonasidan tashqarida (${tech.rsi14}, talab: 42–60)`);
+  const maxLongRsi = isBreakoutLong ? 68 : 60;
+  if (tech.rsi14 > maxLongRsi || tech.rsi14 < 42) {
+    rejectReasons.push(`RSI aniq kirish zonasidan tashqarida (${tech.rsi14}, talab: 42–${maxLongRsi})`);
   }
-  if (scout.volumeSpikeRatio15m < 1.0) {
+  const minLongVol = isBreakoutLong ? 1.5 : 1.0;
+  if (scout.volumeSpikeRatio15m < minLongVol) {
     rejectReasons.push(
-      `15m savdo hajmi past (${scout.volumeSpikeRatio15m}x < 1.0x) — bo'sh likvidlikda kirish bloklandi`
+      `15m savdo hajmi past (${scout.volumeSpikeRatio15m}x < ${minLongVol.toFixed(1)}x) — bo'sh likvidlikda kirish bloklandi`
     );
   }
-  if (stretchAboveEma21Pct > 2.5) {
+  const maxLongStretch = isBreakoutLong ? 3.0 : 2.5;
+  if (stretchAboveEma21Pct > maxLongStretch) {
     rejectReasons.push(
-      `Narx EMA21 dan +${stretchAboveEma21Pct.toFixed(1)}% cho'zilgan (>2.5%) — pullback kutiladi`
+      `Narx EMA21 dan +${stretchAboveEma21Pct.toFixed(1)}% cho'zilgan (>${maxLongStretch}%) — pullback kutiladi`
     );
   }
-  if (tech.isPullbackReclaim === false) {
+  if (!isBreakoutLong && tech.isPullbackReclaim === false) {
     rejectReasons.push("EMA9/21 pullback-reclaim tasdig'i yo'q — yashil shamni quvish bloklandi");
   }
 
@@ -426,6 +465,19 @@ export function runCriticRiskAgent(
     }
   }
 
+  let longOiAdjust = 0;
+  if (longOiChange1h !== null) {
+    if (longOiChange1h >= 2.0 && (fundingPct === null || fundingPct < 0.04)) {
+      longOiAdjust = 3;
+    } else if (longOiChange1h <= -3.0 && scout.priceChange24hPct > 4) {
+      softWarnings.push(
+        `Open Interest tushmoqda (${longOiChange1h}%) — short-covering pump ehtimoli`
+      );
+      longOiAdjust = -3;
+      starPenalty += 1;
+    }
+  }
+
   const fundamentalBoost = fundamental ? fundamental.fundamentalScore * 0.1 : 8;
   const confidenceScore = Math.max(
     0,
@@ -436,7 +488,8 @@ export function runCriticRiskAgent(
           tech.techScore * 0.44 +
           macro.macroScore * 0.26 +
           fundamentalBoost +
-          orderFlowAdjust -
+          orderFlowAdjust +
+          longOiAdjust -
           Math.min(starPenalty * 2, 8)
       )
     )
@@ -494,6 +547,7 @@ export function runCriticRiskAgent(
     direction: tech.direction,
     verdict,
     tradeMode,
+    strategyType: longStrategyType,
     confidenceScore,
     longTermStars,
     suggestedSizeMultiplier,

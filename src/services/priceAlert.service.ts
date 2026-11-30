@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { isFilteredOutSymbol } from "../agents/scout.agent";
+import { loadKvStateFromDb, persistDualState, registerDbHydrator } from "./persistence.service";
 
 export interface PriceAlertItem {
   id: string;
@@ -33,13 +34,15 @@ function loadAlerts(): PriceAlertItem[] {
 }
 
 function saveAlerts(): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(ALERTS_FILE, JSON.stringify(alerts, null, 2), "utf-8");
-  } catch {
-    // Non-fatal
-  }
+  persistDualState("price_alerts", "price_alerts.json", alerts);
 }
+
+registerDbHydrator(async () => {
+  const remote = await loadKvStateFromDb<PriceAlertItem[]>("price_alerts");
+  if (Array.isArray(remote)) {
+    alerts = remote;
+  }
+});
 
 export function addPriceAlert(
   rawSymbol: string,

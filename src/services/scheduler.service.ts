@@ -1,13 +1,31 @@
 import { runScoutScan, ScoutScanSnapshot } from "../agents/scout.agent";
-import { PipelineRunSnapshot, runFiveAgentPipeline } from "./pipeline.service";
+import {
+  PipelineRunSnapshot,
+  runFastMonitorCycle,
+  runFiveAgentPipeline
+} from "./pipeline.service";
+
+// =============================================================================
+// STAGE 8.0 — TWO-LOOP BROAD FUNNEL SCHEDULER
+// 1. 60s Fast Monitor Loop: 1 ticker call + 1m high/low wicks for active signals,
+//    demo portfolio, and price alerts (zero wasted 15m recalculation!).
+// 2. 15m Candle-Close Broad Scan Loop (:00/:15/:30/:45 + boot): runs full
+//    TOP 250-300 + 20 Wildcard inverted-pyramid scan once per closed 15m bar.
+// =============================================================================
 
 let latestSnapshot: ScoutScanSnapshot | null = null;
 let latestPipeline: PipelineRunSnapshot | null = null;
 let isScanning = false;
 let totalScans = 0;
 let totalPipelineRuns = 0;
+let totalFastMonitors = 0;
+let lastCandleSlotScanned = -1;
 let lastError: string | null = null;
 let intervalHandle: NodeJS.Timeout | null = null;
+
+function get15mCandleSlot(nowMs = Date.now()): number {
+  return Math.floor(nowMs / (15 * 60 * 1000));
+}
 
 export async function triggerScoutScanNow(): Promise<ScoutScanSnapshot> {
   if (isScanning && latestSnapshot) {
@@ -20,7 +38,7 @@ export async function triggerScoutScanNow(): Promise<ScoutScanSnapshot> {
     totalScans++;
     lastError = null;
     console.log(
-      `[Scout Agent] Scan #${totalScans} done in ${snapshot.durationMs}ms | Eligible: ${snapshot.liquidEligibleCount} | Anomalies: ${snapshot.anomaliesDetected} | Mirror: ${snapshot.activeMirror}`
+      `[Scout Agent] Broad Scan #${totalScans} done in ${snapshot.durationMs}ms | Scanned: ${snapshot.deepScannedCount} | 15m Setups: ${snapshot.prefilterPassedCount ?? 0} | Mirror: ${snapshot.activeMirror}`
     );
     return snapshot;
   } catch (err) {
@@ -41,17 +59,43 @@ export async function triggerPipelineRunNow(): Promise<PipelineRunSnapshot> {
     const { scoutSnapshot, pipelineSnapshot } = await runFiveAgentPipeline();
     latestSnapshot = scoutSnapshot;
     latestPipeline = pipelineSnapshot;
+    lastCandleSlotScanned = get15mCandleSlot();
     totalScans++;
     totalPipelineRuns++;
     lastError = null;
     console.log(
-      `[5-Agent Pipeline] Run #${totalPipelineRuns} done in ${pipelineSnapshot.durationMs}ms | Evaluated: ${pipelineSnapshot.evaluatedCount} | Approved: ${pipelineSnapshot.approvedCount} | Rejected: ${pipelineSnapshot.rejectedCount} | Mirror: ${scoutSnapshot.activeMirror}`
+      `[5-Agent Pipeline] Broad Run #${totalPipelineRuns} done in ${pipelineSnapshot.durationMs}ms | Scanned: ${scoutSnapshot.deepScannedCount} | Deep: ${pipelineSnapshot.deepAnalyzedCount ?? 0} | Approved: ${pipelineSnapshot.approvedCount} | Mirror: ${scoutSnapshot.activeMirror}`
     );
     return pipelineSnapshot;
   } catch (err) {
     lastError = err instanceof Error ? err.message : "Unknown pipeline error";
     console.error("[5-Agent Pipeline] Run failed:", lastError);
     throw err;
+  } finally {
+    isScanning = false;
+  }
+}
+
+async function runScheduledTick(): Promise<void> {
+  if (isScanning) return;
+  const currentSlot = get15mCandleSlot();
+  const secIntoBar = Math.floor((Date.now() % (15 * 60 * 1000)) / 1000);
+
+  // Trigger full TOP 250-300 broad scan once per closed 15m candle (after 5s close buffer)
+  if (currentSlot !== lastCandleSlotScanned && secIntoBar >= 5) {
+    await triggerPipelineRunNow();
+    return;
+  }
+
+  // Otherwise run ultra-lightweight 60s monitor (TP/SL 1m wicks + demo + alerts)
+  isScanning = true;
+  try {
+    await runFastMonitorCycle();
+    totalFastMonitors++;
+    lastError = null;
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : "Fast monitor error";
+    console.error("[Fast Monitor] Tick failed:", lastError);
   } finally {
     isScanning = false;
   }
@@ -70,9 +114,11 @@ export function getSchedulerStats() {
     isScanning,
     totalScans,
     totalPipelineRuns,
+    totalFastMonitors,
     lastScanAt: latestSnapshot?.scannedAt ?? null,
     lastPipelineRunAt: latestPipeline?.runAt ?? null,
     lastApprovedCount: latestPipeline?.approvedCount ?? 0,
+    lastDeepScannedCount: latestSnapshot?.deepScannedCount ?? 0,
     activeMirror: latestSnapshot?.activeMirror ?? null,
     lastError
   };
@@ -80,11 +126,12 @@ export function getSchedulerStats() {
 
 export function startScoutScheduler(intervalMs = 60_000): void {
   if (intervalHandle) return;
-  // Fire initial full 5-agent pipeline cycle in background
+  // Fire initial full TOP 250-300 5-agent pipeline cycle in background on boot
   triggerPipelineRunNow().catch(() => {});
   intervalHandle = setInterval(() => {
-    triggerPipelineRunNow().catch(() => {});
+    runScheduledTick().catch(() => {});
   }, intervalMs);
+  intervalHandle.unref();
 }
 
 export function stopScoutScheduler(): void {
