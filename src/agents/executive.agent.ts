@@ -32,10 +32,14 @@ export interface TelegramSendResult {
 }
 
 function roundPrice(price: number): number {
-  if (price >= 100) return Number(price.toFixed(2));
-  if (price >= 1) return Number(price.toFixed(4));
-  if (price >= 0.01) return Number(price.toFixed(5));
-  return Number(price.toFixed(7));
+  if (!Number.isFinite(price) || price === 0) return 0;
+  const abs = Math.abs(price);
+  if (abs >= 100) return Number(price.toFixed(2));
+  if (abs >= 1) return Number(price.toFixed(4));
+  if (abs >= 0.01) return Number(price.toFixed(5));
+  if (abs >= 0.0001) return Number(price.toFixed(7));
+  if (abs >= 0.000001) return Number(price.toFixed(9));
+  return Number(price.toPrecision(5));
 }
 
 export function formatEntryZoneRange(entryPrice: number): string {
@@ -81,13 +85,15 @@ export function formatThreeLineAgentSummary(
       ? ` | OI: ${macro.openInterestChange1hPct >= 0 ? "+" : ""}${macro.openInterestChange1hPct}%`
       : "";
   const stratSegment =
-    critic.strategyType === "CLEAN_BREAKOUT" || tech.isCleanBreakout
-      ? " [Clean Breakout]"
-      : tech.isPullbackReclaim
-        ? " [Pullback]"
-        : tech.isRallyRejection
-          ? " [Rally-Rejection]"
-          : "";
+    critic.strategyType === "MEAN_REV_TREND" || tech.isMeanRevTrend
+      ? " [Precision BB Mean-Rev]"
+      : critic.strategyType === "CLEAN_BREAKOUT" || tech.isCleanBreakout
+        ? " [Clean Breakout]"
+        : tech.isPullbackReclaim
+          ? " [Pullback]"
+          : tech.isRallyRejection
+            ? " [Rally-Rejection]"
+            : "";
 
   return [
     `• *Trend:* 15M/${trend1h}/${trend4h}${stratSegment} | RSI: ${Math.round(tech.rsi14)} (${rsiStateUz})${adxSegment}`,
@@ -120,6 +126,9 @@ export function formatTelegramSignalCard(
   const tp3 =
     tech.tp3Price ??
     roundPrice(tech.entryPrice + (tech.takeProfitPrice - tech.entryPrice) * 1.35);
+  const isMeanRev = critic.strategyType === "MEAN_REV_TREND" || tech.isMeanRevTrend;
+  const tp1SplitLabel = isMeanRev ? "70% yopish → SL BE+" : "60% yopish";
+  const tp2SplitLabel = isMeanRev ? "30% asosiy" : "40% asosiy";
   const starsText = critic.longTermStars ? ` | ${critic.longTermStars.label}` : "";
   const sizeMult = critic.suggestedSizeMultiplier ?? 1.0;
   const threeLineSummary = formatThreeLineAgentSummary(tech, macro, critic, fundamental, orderFlow);
@@ -132,8 +141,8 @@ export function formatTelegramSignalCard(
     `📊 *Ishonch:* ${critic.confidenceScore}/100${starsText} | 💰 *Tavsiya hajm:* ${sizeMult.toFixed(1)}x`,
     ``,
     `🎯 *Kirish (Entry):* \`${tech.entryPrice}\` (Zona: \`${entryZone}\`)`,
-    `✅ *TP1 (60% yopish):* \`${tp1}\``,
-    `✅ *TP2 (40% asosiy):* \`${tp2}\``,
+    `✅ *TP1 (${tp1SplitLabel}):* \`${tp1}\``,
+    `✅ *TP2 (${tp2SplitLabel}):* \`${tp2}\``,
     `🚀 *TP3 (Max runner):* \`${tp3}\``,
     `🛑 *Stop-Loss (SL):* \`${tech.stopLossPrice}\``,
     `⚖️ *Risk / Foyda (R:R):* 1:${tech.riskRewardRatio}`,
@@ -149,15 +158,22 @@ export function formatTelegramSignalCard(
 
 export function formatTp1BreakevenCard(trade: DemoTradeItem): string {
   const dirTag = trade.direction === "SHORT" ? "🔴 SHORT 1x" : "🟢 LONG";
-  const trailNote =
-    trade.direction === "SHORT"
+  const isMeanRev = trade.strategyType === "MEAN_REV_TREND";
+  const tp1Pct = isMeanRev ? "70%" : "60%";
+  const remPct = isMeanRev ? "30%" : "40%";
+  const slModeUz = isMeanRev ? "zararsiz+ (BE+) himoyaga" : "yumshoq himoyaga";
+  const trailNote = isMeanRev
+    ? trade.direction === "SHORT"
+      ? "-1.0R da -0.45R foyda himoyasiga tushadi"
+      : "1.0R da +0.45R ga ko'tariladi"
+    : trade.direction === "SHORT"
       ? "-2.3R da -0.5R foyda himoyasiga tushadi"
       : "2.3R da +0.5R ga ko'tariladi";
   return [
-    `🎯 *TP1 URILDI (${trade.symbol} | ${dirTag})* — 60% foyda olindi! Qolgan 40% SL \`${trade.stopLossPrice}\` yumshoq himoyaga surildi!`,
+    `🎯 *TP1 URILDI (${trade.symbol} | ${dirTag})* — ${tp1Pct} foyda olindi! Qolgan ${remPct} SL \`${trade.stopLossPrice}\` ${slModeUz} surildi!`,
     ``,
     `🪙 *Juftlik:* \`${trade.symbol}\` (${trade.tradeMode} • ${dirTag})`,
-    `✅ *TP1 (60%):* \`${trade.tp1Price}\` | 🎯 *TP2 (40%):* \`${trade.tp2Price}\` | 🚀 *TP3:* \`${trade.tp3Price}\``,
+    `✅ *TP1 (${tp1Pct}):* \`${trade.tp1Price}\` | 🎯 *TP2 (${remPct}):* \`${trade.tp2Price}\` | 🚀 *TP3:* \`${trade.tp3Price}\``,
     `🛡️ *Yangi Stop-Loss:* \`${trade.stopLossPrice}\` (${trailNote})`
   ].join("\n");
 }

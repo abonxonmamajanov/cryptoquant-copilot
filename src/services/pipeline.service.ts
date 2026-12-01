@@ -1,3 +1,4 @@
+import { env } from "../config/env";
 import { fetchMexcTickers24h, MexcTicker24h } from "./mexcClient.service";
 import {
   runScoutScan,
@@ -317,11 +318,22 @@ export async function runFiveAgentPipeline(scoutOptions?: ScoutScanOptions): Pro
   for (const candidate of evaluationPool) {
     const rawTechnician = await runTechnicianAgent(candidate);
 
-    if (rawTechnician.direction === "SKIP") {
+    if (
+      rawTechnician.direction === "SKIP" ||
+      (env.LIVE_STRATEGY_PROFILE === "PRECISION_80" &&
+        !rawTechnician.isMeanRevTrend &&
+        rawTechnician.setupType !== "MEAN_REV_TREND")
+    ) {
       // Only include up to MAX_DISPLAY_FALLBACK skipped records for Dashboard telemetry
       if (records.length < MAX_DISPLAY_FALLBACK) {
         const lightMacro = buildLightweightSkippedMacro(candidate.symbol, btcMacroCached);
         const criticRisk = runCriticRiskAgent(candidate, rawTechnician, lightMacro);
+        if (rawTechnician.direction !== "SKIP") {
+          criticRisk.verdict = "REJECT";
+          criticRisk.reasons = [
+            "Stage 8.1 Precision-80 filtri: faqat 90 kunlik tasdiqlangan MEAN_REV_TREND (81.7% WR) signallari yuboriladi"
+          ];
+        }
         records.push({
           scout: candidate,
           technician: rawTechnician,
@@ -365,6 +377,7 @@ export async function runFiveAgentPipeline(scoutOptions?: ScoutScanOptions): Pro
     ]);
 
     const isLiveSetup =
+      rawTechnician.isMeanRevTrend === true ||
       (rawTechnician.direction === "LONG" &&
         (rawTechnician.isPullbackReclaim !== false || rawTechnician.isCleanBreakout === true)) ||
       (rawTechnician.direction === "SHORT" &&

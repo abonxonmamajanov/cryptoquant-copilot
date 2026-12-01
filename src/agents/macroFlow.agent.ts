@@ -1,6 +1,7 @@
 import axios from "axios";
 import { fetchMexcKlines, fetchMexcOrderBook } from "../services/mexcClient.service";
 import { resilientHttpsAgent } from "../services/marketHealth.service";
+import { calcAdx14 } from "./technician.agent";
 
 export type TrendRegime = "BULLISH" | "NEUTRAL" | "BEARISH";
 
@@ -9,10 +10,16 @@ export interface MacroFlowResult {
   btcChange1hPct: number;
   btcTrend1h?: TrendRegime;
   btcTrend4h?: TrendRegime;
+  btcAbove1hEma50?: boolean;
+  btcBelow1hEma50?: boolean;
   btcAbove4hEma50?: boolean;
+  btcBelow4hEma50?: boolean;
   above1hEma50?: boolean;
+  below1hEma50?: boolean;
   above4hEma50?: boolean;
   below4hEma50?: boolean;
+  adx1h?: number;
+  adx4h?: number;
   bidDepthUsd: number;
   askDepthUsd: number;
   bidAskRatio: number;
@@ -34,7 +41,10 @@ interface BtcMacroSnapshot {
   change1hPct: number;
   trend1h: TrendRegime;
   trend4h: TrendRegime;
+  above1hEma50: boolean;
+  below1hEma50: boolean;
   above4hEma50: boolean;
+  below4hEma50: boolean;
   ts: number;
 }
 
@@ -55,12 +65,14 @@ function calcEma(values: number[], period: number): number {
 async function detectTimeframeTrend(
   symbol: string,
   interval: "1h" | "4h"
-): Promise<{ regime: TrendRegime; aboveEma50: boolean }> {
+): Promise<{ regime: TrendRegime; aboveEma50: boolean; belowEma50: boolean; adx14: number }> {
   try {
-    // Stage 8.0 fix: fetch 120 candles for both 1h and 4h so EMA(50) is fully warmed up
+    // Stage 8.0/8.1: fetch 120 candles for both 1h and 4h so EMA(50) & Wilder ADX(14) are fully warmed up
     const limit = 120;
     const klines = await fetchMexcKlines(symbol, interval, limit);
-    if (klines.length < 10) return { regime: "NEUTRAL", aboveEma50: true };
+    if (klines.length < 10) {
+      return { regime: "NEUTRAL", aboveEma50: true, belowEma50: false, adx14: 20 };
+    }
     const closed = klines.slice(0, klines.length - 1);
     const closes = closed.map((k) => k.close);
     const ema9 = calcEma(closes, 9);
@@ -68,24 +80,30 @@ async function detectTimeframeTrend(
     const ema50 = calcEma(closes, 50);
     const last = closes[closes.length - 1];
     const aboveEma50 = closes.length >= 50 ? last > ema50 && ema21 >= ema50 * 0.995 : true;
+    const belowEma50 = closes.length >= 50 ? last < ema50 && ema21 <= ema50 * 1.005 : false;
+    const adx14 = calcAdx14(closed);
 
-    if (ema9 > ema21 * 1.001 && last >= ema9 * 0.998) return { regime: "BULLISH", aboveEma50 };
-    if (ema9 < ema21 * 0.999 && last <= ema9 * 1.002) return { regime: "BEARISH", aboveEma50 };
-    return { regime: "NEUTRAL", aboveEma50 };
+    if (ema9 > ema21 * 1.001 && last >= ema9 * 0.998) {
+      return { regime: "BULLISH", aboveEma50, belowEma50, adx14 };
+    }
+    if (ema9 < ema21 * 0.999 && last <= ema9 * 1.002) {
+      return { regime: "BEARISH", aboveEma50, belowEma50, adx14 };
+    }
+    return { regime: "NEUTRAL", aboveEma50, belowEma50, adx14 };
   } catch {
-    return { regime: "NEUTRAL", aboveEma50: true };
+    return { regime: "NEUTRAL", aboveEma50: true, belowEma50: false, adx14: 20 };
   }
 }
 
 async function fetchBinanceOrderBookDepth(
   symbol: string
-): Promise<{ bidUsd: number; askUsd: number } | null> {
+): Promise<{ bidUsd: number; askUsd: number; bestBid: number; bestAsk: number } | null> {
   try {
     const res = await axios.get<{
       bids?: Array<[string, string]>;
       asks?: Array<[string, string]>;
     }>(`https://api.binance.com/api/v3/depth?symbol=${encodeURIComponent(symbol)}&limit=20`, {
-      timeout: 2500,
+      timeout: 4500,
       httpsAgent: resilientHttpsAgent
     });
     const bids = res.data?.bids ?? [];
@@ -93,8 +111,10 @@ async function fetchBinanceOrderBookDepth(
     if (bids.length === 0 || asks.length === 0) return null;
     const bidUsd = bids.reduce((sum, [p, q]) => sum + Number(p) * Number(q), 0);
     const askUsd = asks.reduce((sum, [p, q]) => sum + Number(p) * Number(q), 0);
+    const bestBid = Number(bids[0]?.[0] ?? 0);
+    const bestAsk = Number(asks[0]?.[0] ?? 0);
     if (!Number.isFinite(bidUsd) || !Number.isFinite(askUsd)) return null;
-    return { bidUsd, askUsd };
+    return { bidUsd, askUsd, bestBid, bestAsk };
   } catch {
     return null;
   }
@@ -207,7 +227,10 @@ export async function getBtcMacroState(): Promise<BtcMacroSnapshot> {
       change1hPct,
       trend1h: t1h.regime,
       trend4h: t4h.regime,
+      above1hEma50: t1h.aboveEma50,
+      below1hEma50: t1h.belowEma50,
       above4hEma50: t4h.aboveEma50,
+      below4hEma50: t4h.belowEma50,
       ts: now
     };
     return cachedBtcMacro;
@@ -217,7 +240,10 @@ export async function getBtcMacroState(): Promise<BtcMacroSnapshot> {
         change1hPct: 0,
         trend1h: "NEUTRAL",
         trend4h: "NEUTRAL",
+        above1hEma50: true,
+        below1hEma50: false,
         above4hEma50: true,
+        below4hEma50: false,
         ts: now
       }
     );
@@ -228,7 +254,7 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
   const started = Date.now();
   const [book, binanceBook, btcMacro, trend1hInfo, trend4hInfo, fundingRatePct, oiSnap] =
     await Promise.all([
-      fetchMexcOrderBook(symbol, 20),
+      fetchMexcOrderBook(symbol, 20).catch(() => null),
       fetchBinanceOrderBookDepth(symbol),
       getBtcMacroState(),
       detectTimeframeTrend(symbol, "1h"),
@@ -240,14 +266,18 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
   const trend1h = trend1hInfo.regime;
   const trend4h = trend4hInfo.regime;
   const above1hEma50 = trend1hInfo.aboveEma50;
+  const below1hEma50 = trend1hInfo.belowEma50;
   const above4hEma50 = trend4hInfo.aboveEma50;
-  const below4hEma50 = !above4hEma50;
+  const below4hEma50 = trend4hInfo.belowEma50;
+  const adx1h = trend1hInfo.adx14;
+  const adx4h = trend4hInfo.adx14;
   const btcChange1hPct = btcMacro.change1hPct;
 
-  const mexcBidUsd = book.bids.reduce((sum, [p, q]) => sum + p * q, 0);
-  const mexcAskUsd = book.asks.reduce((sum, [p, q]) => sum + p * q, 0);
+  const mexcBidUsd = book ? book.bids.reduce((sum, [p, q]) => sum + p * q, 0) : 0;
+  const mexcAskUsd = book ? book.asks.reduce((sum, [p, q]) => sum + p * q, 0) : 0;
 
-  const exchanges: string[] = ["MEXC"];
+  const exchanges: string[] = [];
+  if (book && (mexcBidUsd > 0 || mexcAskUsd > 0)) exchanges.push("MEXC");
   let totalBidUsd = mexcBidUsd;
   let totalAskUsd = mexcAskUsd;
   if (binanceBook) {
@@ -255,13 +285,14 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
     totalBidUsd += binanceBook.bidUsd;
     totalAskUsd += binanceBook.askUsd;
   }
+  if (exchanges.length === 0) exchanges.push("MEXC");
 
   const bidDepthUsd = Math.round(totalBidUsd);
   const askDepthUsd = Math.round(totalAskUsd);
   const bidAskRatio = askDepthUsd > 0 ? Number((bidDepthUsd / askDepthUsd).toFixed(2)) : 1;
 
-  const bestBid = book.bids[0]?.[0] ?? 0;
-  const bestAsk = book.asks[0]?.[0] ?? 0;
+  const bestBid = book?.bids[0]?.[0] ?? binanceBook?.bestBid ?? 0;
+  const bestAsk = book?.asks[0]?.[0] ?? binanceBook?.bestAsk ?? 0;
   const spreadPct =
     bestBid > 0 && bestAsk > 0 ? Number((((bestAsk - bestBid) / bestBid) * 100).toFixed(3)) : 0;
 
@@ -316,10 +347,16 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
     btcChange1hPct,
     btcTrend1h: btcMacro.trend1h,
     btcTrend4h: btcMacro.trend4h,
+    btcAbove1hEma50: btcMacro.above1hEma50,
+    btcBelow1hEma50: btcMacro.below1hEma50,
     btcAbove4hEma50: btcMacro.above4hEma50,
+    btcBelow4hEma50: btcMacro.below4hEma50,
     above1hEma50,
+    below1hEma50,
     above4hEma50,
     below4hEma50,
+    adx1h,
+    adx4h,
     bidDepthUsd,
     askDepthUsd,
     bidAskRatio,

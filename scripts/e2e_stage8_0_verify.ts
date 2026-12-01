@@ -24,7 +24,8 @@ import { generateDailyAiSummary, generateSlPostMortemAi, generateWeeklyAiSummary
 import { fetchNyMacroSnapshot, formatNyMacroTelegramCard } from "../src/services/nyMacro.service";
 import { getUnifiedCircuitBreakerStatus, recordSignalOutcome, resetCircuitBreakerForTest } from "../src/services/circuitBreaker.service";
 import { resetCooldownsForTest } from "../src/services/cooldown.service";
-import { getPersistenceStatus, persistDualState, readJsonFileSafe } from "../src/services/persistence.service";
+import { getOptionalPrismaClient, getPersistenceStatus, persistDualState, readJsonFileSafe } from "../src/services/persistence.service";
+import { resilientHttpsAgent } from "../src/services/marketHealth.service";
 import type { MexcKline } from "../src/services/mexcClient.service";
 import type { OrderFlowReport } from "../src/services/orderFlow.service";
 
@@ -443,6 +444,11 @@ async function main() {
   resetCooldownsForTest();
   const probeFile = path.join(process.cwd(), "data", "stage8_test_probe.json");
   if (fs.existsSync(probeFile)) fs.unlinkSync(probeFile);
+  resilientHttpsAgent.destroy();
+  const prisma = getOptionalPrismaClient();
+  if (prisma?.$disconnect) {
+    await prisma.$disconnect().catch(() => {});
+  }
   console.log("=== Stage 8.0 E2E Verification Completed Successfully ===");
 }
 

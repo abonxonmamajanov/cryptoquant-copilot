@@ -149,6 +149,8 @@ app.get("/health", (_req, res) => {
     service: "cryptoquant-copilot",
     stage: "stage-6.2-dual-direction-1x-short",
     stage8: "stage-8.0-production-quant-engine",
+    stage8_1: "stage-8.1-precision80-verified",
+    strategyProfile: env.LIVE_STRATEGY_PROFILE,
     status: "ok",
     activeDirectionFilter: getActiveDirectionFilter(),
     telegramBotRunning: isTelegramBotRunning(),

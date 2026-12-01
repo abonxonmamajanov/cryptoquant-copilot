@@ -2,7 +2,7 @@ import fs from "fs";
 import path from "path";
 import { loadKvStateFromDb, persistDualState, registerDbHydrator } from "./persistence.service";
 
-const SIGNAL_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 2 hours standard anti-spam per symbol
+const SIGNAL_COOLDOWN_MS = 4 * 60 * 60 * 1000; // 4 hours (16 x 15m bars) verified Stage 8.1 anti-spam per symbol
 const SL_FIRST_LOCK_MS = 6 * 60 * 60 * 1000; // 6 hours backoff after 1st Stop-Loss on symbol
 const SL_REPEAT_LOCK_MS = 24 * 60 * 60 * 1000; // 24 hours lockout after >=2 Stop-Losses on same symbol in 24h
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;

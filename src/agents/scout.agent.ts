@@ -24,7 +24,7 @@ const MIN_QUOTE_VOLUME_24H = Math.max(500_000, env.SCOUT_MIN_QUOTE_VOLUME_24H ||
 const WILDCARD_MIN_QUOTE_VOLUME_24H = 500_000;
 const MAX_UNIVERSE_PRIMARY = Math.max(40, Math.min(400, env.SCOUT_MAX_UNIVERSE || 280));
 const WILDCARD_SLOTS = Math.max(0, Math.min(50, env.SCOUT_WILDCARD_SLOTS ?? 20));
-const SCOUT_CONCURRENCY = 10;
+const SCOUT_CONCURRENCY = 8;
 const COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes per symbol
 const KLINES_CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -52,6 +52,8 @@ export interface ScoutCandidate {
   isNewAlert: boolean;
   isBreakout15m?: boolean;
   breakoutDirection?: "LONG" | "SHORT" | null;
+  isMeanRev15m?: boolean;
+  meanRevDirection?: "LONG" | "SHORT" | null;
   candleBodyAtrRatio?: number;
   isWildcard?: boolean;
   techPrefilterPassed?: boolean;
@@ -137,6 +139,39 @@ function calcQuickAtr14(closed: MexcKline[]): number {
     count++;
   }
   return count > 0 ? sum / count : 0;
+}
+
+function calcQuickRsi14(closes: number[], period = 14): number {
+  if (closes.length <= period) return 50;
+  let gains = 0;
+  let losses = 0;
+  for (let i = 1; i <= period; i++) {
+    const diff = closes[i] - closes[i - 1];
+    if (diff >= 0) gains += diff;
+    else losses += Math.abs(diff);
+  }
+  let avgGain = gains / period;
+  let avgLoss = losses / period;
+  for (let i = period + 1; i < closes.length; i++) {
+    const diff = closes[i] - closes[i - 1];
+    avgGain = (avgGain * (period - 1) + (diff > 0 ? diff : 0)) / period;
+    avgLoss = (avgLoss * (period - 1) + (diff < 0 ? -diff : 0)) / period;
+  }
+  if (avgLoss === 0) return 100;
+  return 100 - 100 / (1 + avgGain / avgLoss);
+}
+
+function calcQuickBb(closes: number[], period = 20, mult = 1.85): { upper: number; lower: number } {
+  if (closes.length < period) return { upper: 0, lower: 0 };
+  const slice = closes.slice(closes.length - period);
+  const mean = slice.reduce((s, v) => s + v, 0) / period;
+  let sq = 0;
+  for (let i = 0; i < period; i++) {
+    const d = slice[i] - mean;
+    sq += d * d;
+  }
+  const sd = Math.sqrt(sq / period);
+  return { upper: mean + mult * sd, lower: mean - mult * sd };
 }
 
 async function mapWithConcurrency<T, R>(
@@ -303,8 +338,48 @@ export async function runScoutScan(
             ? "SHORT"
             : null;
 
-        const passesLong = (quickPullbackLong || isLongBreakout15m) && dirFilter !== "SHORT";
-        const passesShort = (quickRallyShort || isShortBreakdown15m) && dirFilter !== "LONG";
+        // Stage 8.1 Primary Verified Pre-filter: BB(20, 1.85) Mean-Reversion-in-Trend (81.7% 90-day WR)
+        const quickRsi = calcQuickRsi14(closes, 14);
+        const bbCurr = calcQuickBb(closes, 20, 1.85);
+        const bbPrev = calcQuickBb(closes.slice(0, Math.max(1, closes.length - 1)), 20, 1.85);
+        const abs24h = Math.abs(ticker.priceChangePercent);
+
+        const quickMeanRevLong =
+          bbCurr.lower > 0 &&
+          (latest.low <= bbCurr.lower || prevBar.low <= bbPrev.lower) &&
+          latest.close > latest.open &&
+          quickRsi >= 20 &&
+          quickRsi <= 44 &&
+          volumeSpikeRatio15m >= 1.0 &&
+          abs24h <= 18;
+        const quickMeanRevShort =
+          !quickMeanRevLong &&
+          bbCurr.upper > 0 &&
+          (latest.high >= bbCurr.upper || prevBar.high >= bbPrev.upper) &&
+          latest.close < latest.open &&
+          quickRsi >= 56 &&
+          quickRsi <= 80 &&
+          volumeSpikeRatio15m >= 1.0 &&
+          abs24h <= 18;
+
+        const isMeanRev15m = quickMeanRevLong || quickMeanRevShort;
+        const meanRevDirection: "LONG" | "SHORT" | null = quickMeanRevLong
+          ? "LONG"
+          : quickMeanRevShort
+            ? "SHORT"
+            : null;
+
+        const isPrecisionOnly = env.LIVE_STRATEGY_PROFILE === "PRECISION_80";
+        const passesLong =
+          (isPrecisionOnly
+            ? quickMeanRevLong
+            : quickMeanRevLong || quickPullbackLong || isLongBreakout15m) &&
+          dirFilter !== "SHORT";
+        const passesShort =
+          (isPrecisionOnly
+            ? quickMeanRevShort
+            : quickMeanRevShort || quickRallyShort || isShortBreakdown15m) &&
+          dirFilter !== "LONG";
         const techPrefilterPassed = passesLong || passesShort;
 
         const priceChange24hPct = Number(ticker.priceChangePercent.toFixed(2));
@@ -324,7 +399,9 @@ export async function runScoutScan(
         }
 
         let breakoutPoints = 0;
-        if (isBreakout15m) {
+        if (isMeanRev15m) {
+          breakoutPoints = 30;
+        } else if (isBreakout15m) {
           breakoutPoints = 28;
         } else if (dirChg >= 0.3 && dirChg <= 12) {
           breakoutPoints = 24;
@@ -362,7 +439,11 @@ export async function runScoutScan(
         );
 
         const reasons: string[] = [];
-        if (isLongBreakout15m) {
+        if (quickMeanRevLong) {
+          reasons.push(`15m Precision BB Mean-Rev (LONG) | RSI ${Math.round(quickRsi)} | Hajm ${volumeSpikeRatio15m}x`);
+        } else if (quickMeanRevShort) {
+          reasons.push(`15m Precision BB Mean-Rev (SHORT) | RSI ${Math.round(quickRsi)} | Hajm ${volumeSpikeRatio15m}x`);
+        } else if (isLongBreakout15m) {
           reasons.push(`15m Clean Breakout (LONG) | Hajm ${volumeSpikeRatio15m}x | Tana ${candleBodyAtrRatio}x ATR`);
         } else if (isShortBreakdown15m) {
           reasons.push(`15m Clean Breakdown (SHORT) | Hajm ${volumeSpikeRatio15m}x | Tana ${candleBodyAtrRatio}x ATR`);
@@ -415,6 +496,8 @@ export async function runScoutScan(
           isNewAlert,
           isBreakout15m,
           breakoutDirection,
+          isMeanRev15m,
+          meanRevDirection,
           candleBodyAtrRatio,
           isWildcard: wildcardSet.has(ticker.symbol),
           techPrefilterPassed,

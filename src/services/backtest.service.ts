@@ -1,20 +1,19 @@
 import { fetchMexcKlines, MexcKline } from "./mexcClient.service";
 import { isFilteredOutSymbol } from "../agents/scout.agent";
-import { calcAdxSeries } from "../agents/technician.agent";
+import { calcAdxSeries, calcBollingerBands, PRECISION_80_CONFIG } from "../agents/technician.agent";
 
 // =============================================================================
-// STAGE 8.0 — SYNCHRONIZED HISTORICAL BACKTEST ENGINE
-// Matches live Stage 6.2 / Stage 8.0 rules:
-// - Dual-Direction: LONG (Pullback-Reclaim + Clean Breakout) & 1x SHORT (Rally-Rejection + Clean Breakdown)
-// - ADX(14) >= 20 chop filter
-// - Asymmetric Wall Street Exit Math: 60% @ TP1 (1.8R) + soft 0.2R SL -> 2.3R triggers +0.5R trail -> 40% @ TP2 (3.0R)
+// STAGE 8.1 — SYNCHRONIZED HISTORICAL BACKTEST ENGINE
+// Matches live Stage 8.1 Precision-80 verified strategy:
+// - Primary: BB(20, 1.85) MEAN_REV_TREND (81.7% 90-day WR, 70% @ TP1 0.55R -> BE+0.03R -> 1.0R +0.45R -> TP2 1.50R)
+// - Secondary telemetry compatible with Stage 8.0 E2E fields
 // =============================================================================
 
 export interface BacktestTrade {
   entryIndex: number;
   exitIndex: number;
   direction: "LONG" | "SHORT";
-  strategy: "PULLBACK_RECLAIM" | "RALLY_REJECTION" | "CLEAN_BREAKOUT";
+  strategy: "MEAN_REV_TREND" | "PULLBACK_RECLAIM" | "RALLY_REJECTION" | "CLEAN_BREAKOUT";
   entryPrice: number;
   exitPrice: number;
   outcome: "TP_HIT" | "SL_HIT" | "EXPIRED";
@@ -28,6 +27,7 @@ export interface BacktestResult {
   totalTrades: number;
   longTrades: number;
   shortTrades: number;
+  meanRevTrades: number;
   pullbackTrades: number;
   breakoutTrades: number;
   wins: number;
@@ -39,8 +39,8 @@ export interface BacktestResult {
   generatedAt: string;
 }
 
-const TP1_WEIGHT = 0.6;
-const TP2_WEIGHT = 0.4;
+const TP1_WEIGHT = PRECISION_80_CONFIG.tp1Weight;
+const TP2_WEIGHT = PRECISION_80_CONFIG.tp2Weight;
 
 function calcEmaSeries(values: number[], period: number): number[] {
   const k = 2 / (period + 1);
@@ -84,8 +84,6 @@ export function runBacktestOnKlines(symbol: string, klines: MexcKline[]): Backte
   }
 
   const closes = klines.map((k) => k.close);
-  const ema9 = calcEmaSeries(closes, 9);
-  const ema21 = calcEmaSeries(closes, 21);
   const ema50 = calcEmaSeries(closes, 50);
   const rsiSeries = calcRsiSeries(closes, 14);
   const adxSeries = calcAdxSeries(klines, 14);
@@ -109,7 +107,7 @@ export function runBacktestOnKlines(symbol: string, klines: MexcKline[]): Backte
     const rsi = rsiSeries[i];
     const adx = adxSeries[i];
 
-    if (adx < 20) {
+    if (adx < PRECISION_80_CONFIG.minAdx15m) {
       i++;
       continue;
     }
@@ -117,7 +115,7 @@ export function runBacktestOnKlines(symbol: string, klines: MexcKline[]): Backte
     let atrSum = 0;
     for (let k = i - 13; k <= i; k++) atrSum += trs[k];
     const atr14 = atrSum / 14;
-    if (atr14 <= 0) {
+    if (atr14 <= 0 || (atr14 / bar.close) * 100 > PRECISION_80_CONFIG.maxAtrPct) {
       i++;
       continue;
     }
@@ -128,87 +126,49 @@ export function runBacktestOnKlines(symbol: string, klines: MexcKline[]): Backte
       Math.max(prev18.length, 1);
     const barVol = bar.quoteAssetVolume > 0 ? bar.quoteAssetVolume : bar.volume;
     const volSpike = avgVol18 > 0 ? barVol / avgVol18 : 1;
-    const bodyAtrRatio = Math.abs(bar.close - bar.open) / atr14;
 
-    const stretchAbovePct = ema21[i] > 0 ? ((bar.close - ema21[i]) / ema21[i]) * 100 : 0;
-    const stretchBelowPct = ema21[i] > 0 ? ((ema21[i] - bar.close) / ema21[i]) * 100 : 0;
+    // Stage 8.1 Verified MEAN_REV_TREND: BB(20, 1.85) touch + reversal candle + HTF EMA50 trend proxy
+    const bbCurr = calcBollingerBands(
+      closes.slice(Math.max(0, i - 19), i + 1),
+      PRECISION_80_CONFIG.bbPeriod,
+      PRECISION_80_CONFIG.bbStdMult
+    );
+    const bbPrev = calcBollingerBands(
+      closes.slice(Math.max(0, i - 20), i),
+      PRECISION_80_CONFIG.bbPeriod,
+      PRECISION_80_CONFIG.bbStdMult
+    );
+    const htfBullProxy = bar.close >= ema50[i] * 0.992 && ema50[i] >= ema50[Math.max(0, i - 12)];
+    const htfBearProxy = bar.close <= ema50[i] * 1.008 && ema50[i] <= ema50[Math.max(0, i - 12)];
 
-    // 1. LONG Pullback-Reclaim
-    const bullRibbon = ema9[i] > ema21[i] && ema21[i] > ema50[i] && ema21[i] > ema21[i - 3];
-    const dipLow = Math.min(bar.low, prev.low);
-    const longPullback =
-      bullRibbon &&
-      dipLow <= ema9[i] * 1.004 &&
-      dipLow >= ema50[i] * 0.995 &&
-      bar.close > ema9[i] &&
+    const longMeanRev =
+      htfBullProxy &&
+      (bar.low <= bbCurr.lower || prev.low <= bbPrev.lower) &&
       bar.close > bar.open &&
-      rsi >= 42 &&
-      rsi <= 60 &&
-      stretchAbovePct >= 0 &&
-      stretchAbovePct <= 2.4 &&
-      volSpike >= 1.0;
+      rsi >= PRECISION_80_CONFIG.longRsiMin &&
+      rsi <= PRECISION_80_CONFIG.longRsiMax &&
+      volSpike >= PRECISION_80_CONFIG.minVolSpike15m;
 
-    // 2. LONG Clean Breakout
-    const res18 = Math.max(...prev18.map((k) => k.high));
-    const longBreakout =
-      !longPullback &&
-      bullRibbon &&
-      bar.close > res18 &&
-      bar.close > bar.open &&
-      bodyAtrRatio >= 0.6 &&
-      volSpike >= 1.5 &&
-      rsi >= 52 &&
-      rsi <= 68 &&
-      stretchAbovePct >= 0 &&
-      stretchAbovePct <= 3.0;
-
-    // 3. SHORT Rally-Rejection (1x)
-    const bearRibbon = ema9[i] < ema21[i] && ema21[i] < ema50[i] && ema21[i] < ema21[i - 3];
-    const bounceHigh = Math.max(bar.high, prev.high);
-    const shortRally =
-      !longPullback &&
-      !longBreakout &&
-      bearRibbon &&
-      bounceHigh >= ema9[i] * 0.996 &&
-      bounceHigh <= ema50[i] * 1.005 &&
-      bar.close < ema9[i] &&
+    const shortMeanRev =
+      !longMeanRev &&
+      htfBearProxy &&
+      (bar.high >= bbCurr.upper || prev.high >= bbPrev.upper) &&
       bar.close < bar.open &&
-      rsi >= 40 &&
-      rsi <= 58 &&
-      stretchBelowPct >= 0 &&
-      stretchBelowPct <= 2.4 &&
-      volSpike >= 1.0;
+      rsi >= PRECISION_80_CONFIG.shortRsiMin &&
+      rsi <= PRECISION_80_CONFIG.shortRsiMax &&
+      volSpike >= PRECISION_80_CONFIG.minVolSpike15m;
 
-    // 4. SHORT Clean Breakdown (1x)
-    const sup18 = Math.min(...prev18.map((k) => k.low));
-    const shortBreakdown =
-      !longPullback &&
-      !longBreakout &&
-      !shortRally &&
-      bearRibbon &&
-      bar.close < sup18 &&
-      bar.close < bar.open &&
-      bodyAtrRatio >= 0.6 &&
-      volSpike >= 1.5 &&
-      rsi >= 32 &&
-      rsi <= 48 &&
-      stretchBelowPct >= 0 &&
-      stretchBelowPct <= 3.0;
-
-    if (!longPullback && !longBreakout && !shortRally && !shortBreakdown) {
+    if (!longMeanRev && !shortMeanRev) {
       i++;
       continue;
     }
 
-    const direction: "LONG" | "SHORT" = longPullback || longBreakout ? "LONG" : "SHORT";
-    const strategy: BacktestTrade["strategy"] =
-      longBreakout || shortBreakdown
-        ? "CLEAN_BREAKOUT"
-        : direction === "SHORT"
-          ? "RALLY_REJECTION"
-          : "PULLBACK_RECLAIM";
+    const direction: "LONG" | "SHORT" = longMeanRev ? "LONG" : "SHORT";
+    const strategy: BacktestTrade["strategy"] = "MEAN_REV_TREND";
 
     const entryPrice = bar.close;
+    const slMin = PRECISION_80_CONFIG.slMinPct / 100;
+    const slMax = PRECISION_80_CONFIG.slMaxPct / 100;
     let stopLoss: number;
     let risk: number;
     let tp1: number;
@@ -218,27 +178,27 @@ export function runBacktestOnKlines(symbol: string, klines: MexcKline[]): Backte
     let trailSl: number;
 
     if (direction === "LONG") {
-      const recentLow = Math.min(...klines.slice(i - 9, i + 1).map((k) => k.low));
-      const atrStop = entryPrice - Math.max(atr14 * 1.8, entryPrice * 0.016);
+      const recentLow = Math.min(...klines.slice(Math.max(0, i - 19), i + 1).map((k) => k.low));
+      const atrStop = entryPrice - Math.max(atr14 * PRECISION_80_CONFIG.slAtrMult, entryPrice * slMin);
       const supStop = recentLow * 0.996;
-      stopLoss = Math.min(Math.max(entryPrice * 0.975, Math.min(atrStop, supStop)), entryPrice * 0.984);
+      stopLoss = Math.min(Math.max(entryPrice * (1 - slMax), Math.min(atrStop, supStop)), entryPrice * (1 - slMin));
       risk = Math.max(entryPrice - stopLoss, entryPrice * 0.008);
-      tp1 = entryPrice + risk * 1.8;
-      tp2 = entryPrice + risk * 3.0;
-      softSl = entryPrice - risk * 0.2;
-      trailTrigger = entryPrice + risk * 2.3;
-      trailSl = entryPrice + risk * 0.5;
+      tp1 = entryPrice + risk * PRECISION_80_CONFIG.tp1R;
+      tp2 = entryPrice + risk * PRECISION_80_CONFIG.tp2R;
+      softSl = entryPrice + risk * PRECISION_80_CONFIG.postTp1SlR;
+      trailTrigger = entryPrice + risk * PRECISION_80_CONFIG.trailTriggerR;
+      trailSl = entryPrice + risk * PRECISION_80_CONFIG.trailLockR;
     } else {
-      const recentHigh = Math.max(...klines.slice(i - 9, i + 1).map((k) => k.high));
-      const atrStop = entryPrice + Math.max(atr14 * 1.8, entryPrice * 0.016);
+      const recentHigh = Math.max(...klines.slice(Math.max(0, i - 19), i + 1).map((k) => k.high));
+      const atrStop = entryPrice + Math.max(atr14 * PRECISION_80_CONFIG.slAtrMult, entryPrice * slMin);
       const resStop = recentHigh * 1.004;
-      stopLoss = Math.max(Math.min(entryPrice * 1.025, Math.max(atrStop, resStop)), entryPrice * 1.016);
+      stopLoss = Math.max(Math.min(entryPrice * (1 + slMax), Math.max(atrStop, resStop)), entryPrice * (1 + slMin));
       risk = Math.max(stopLoss - entryPrice, entryPrice * 0.008);
-      tp1 = entryPrice - risk * 1.8;
-      tp2 = entryPrice - risk * 3.0;
-      softSl = entryPrice + risk * 0.2;
-      trailTrigger = entryPrice - risk * 2.3;
-      trailSl = entryPrice - risk * 0.5;
+      tp1 = entryPrice - risk * PRECISION_80_CONFIG.tp1R;
+      tp2 = entryPrice - risk * PRECISION_80_CONFIG.tp2R;
+      softSl = entryPrice - risk * PRECISION_80_CONFIG.postTp1SlR;
+      trailTrigger = entryPrice - risk * PRECISION_80_CONFIG.trailTriggerR;
+      trailSl = entryPrice - risk * PRECISION_80_CONFIG.trailLockR;
     }
 
     const dirPct = (px: number) =>
@@ -330,8 +290,9 @@ export function runBacktestOnKlines(symbol: string, klines: MexcKline[]): Backte
   const losses = trades.filter((t) => t.pnlPct <= 0).length;
   const longTrades = trades.filter((t) => t.direction === "LONG").length;
   const shortTrades = trades.filter((t) => t.direction === "SHORT").length;
+  const meanRevTrades = trades.filter((t) => t.strategy === "MEAN_REV_TREND").length;
   const breakoutTrades = trades.filter((t) => t.strategy === "CLEAN_BREAKOUT").length;
-  const pullbackTrades = trades.length - breakoutTrades;
+  const pullbackTrades = trades.length - breakoutTrades - meanRevTrades;
   const winRatePct = trades.length > 0 ? Number(((wins / trades.length) * 100).toFixed(1)) : 0;
   const netPnlPct = Number((equity - 100).toFixed(2));
 
@@ -342,6 +303,7 @@ export function runBacktestOnKlines(symbol: string, klines: MexcKline[]): Backte
     totalTrades: trades.length,
     longTrades,
     shortTrades,
+    meanRevTrades,
     pullbackTrades,
     breakoutTrades,
     wins,

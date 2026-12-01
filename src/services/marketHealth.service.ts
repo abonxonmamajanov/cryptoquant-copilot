@@ -101,6 +101,7 @@ function resilientLookup(
     if (settled) return;
     if (!err && address) {
       settled = true;
+      dohCache.set(hostname, { ip: address, expiresAt: Date.now() + 60_000 });
       respond(address);
     } else {
       fallbackToDoH(err);
@@ -109,7 +110,11 @@ function resilientLookup(
 }
 
 export const resilientHttpsAgent = new https.Agent({
-  keepAlive: false,
+  keepAlive: true,
+  keepAliveMsecs: 5_000,
+  maxSockets: 12,
+  maxFreeSockets: 4,
+  timeout: 12_000,
   lookup: resilientLookup as unknown as https.AgentOptions["lookup"]
 });
 

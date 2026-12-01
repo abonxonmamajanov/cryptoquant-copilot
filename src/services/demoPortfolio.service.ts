@@ -1,7 +1,8 @@
 import fs from "fs";
 import path from "path";
 import { EvaluatedSignalRecord } from "./pipeline.service";
-import type { TradeMode } from "../agents/technician.agent";
+import { PRECISION_80_CONFIG, TradeMode } from "../agents/technician.agent";
+import type { SignalStrategyType } from "../agents/criticRisk.agent";
 import {
   getOptionalPrismaClient,
   loadKvStateFromDb,
@@ -26,6 +27,7 @@ export interface DemoTradeItem {
   exchange: "MEXC";
   source: DemoTradeSource;
   tradeMode: TradeMode;
+  strategyType?: SignalStrategyType;
   entryPrice: number;
   takeProfitPrice: number;
   tp1Price: number;
@@ -106,10 +108,14 @@ const MAX_HOLD_INTRADAY_MS = 24 * 60 * 60 * 1000; // 24h expiry for intraday
 const MAX_HOLD_SWING_MS = 72 * 60 * 60 * 1000; // 72h expiry for swing
 
 function roundDemoPrice(price: number): number {
-  if (price >= 100) return Number(price.toFixed(2));
-  if (price >= 1) return Number(price.toFixed(4));
-  if (price >= 0.01) return Number(price.toFixed(5));
-  return Number(price.toFixed(7));
+  if (!Number.isFinite(price) || price === 0) return 0;
+  const abs = Math.abs(price);
+  if (abs >= 100) return Number(price.toFixed(2));
+  if (abs >= 1) return Number(price.toFixed(4));
+  if (abs >= 0.01) return Number(price.toFixed(5));
+  if (abs >= 0.0001) return Number(price.toFixed(7));
+  if (abs >= 0.000001) return Number(price.toFixed(9));
+  return Number(price.toPrecision(5));
 }
 
 function demoDirPctDiff(direction: "LONG" | "SHORT", entry: number, target: number): number {
@@ -177,6 +183,7 @@ function normalizeLoadedTrade(t: Partial<DemoTradeItem>): DemoTradeItem {
     exchange: "MEXC",
     source: t.source === "MANUAL" ? "MANUAL" : "AUTO",
     tradeMode: t.tradeMode === "SWING" ? "SWING" : "INTRADAY",
+    strategyType: t.strategyType,
     entryPrice: entry,
     takeProfitPrice: tp,
     tp1Price: Number(t.tp1Price ?? entry + (tp - entry) * 0.6),
@@ -266,6 +273,11 @@ function buildDemoTradeItem(
     record.technician.tp3Price ??
     roundDemoPrice(entry + signDir * risk * (tradeMode === "SWING" ? 4.6 : 4.0));
   const convictionMultiplier = record.criticRisk.suggestedSizeMultiplier ?? 1.0;
+  const strategyType: SignalStrategyType | undefined =
+    record.criticRisk.strategyType ??
+    (record.technician.isMeanRevTrend || record.technician.setupType === "MEAN_REV_TREND"
+      ? "MEAN_REV_TREND"
+      : undefined);
 
   return {
     id: `demo_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -274,6 +286,7 @@ function buildDemoTradeItem(
     exchange: "MEXC",
     source,
     tradeMode,
+    strategyType,
     entryPrice: entry,
     takeProfitPrice: tp2,
     tp1Price: tp1,
@@ -307,12 +320,15 @@ function applyClosedTradePnl(
   status: DemoTradeStatus,
   now = Date.now()
 ): void {
-  // Stage 6.2 Wall Street 60% / 40% partial exit math (1x LONG or 1x SHORT):
+  // Stage 8.1 MEAN_REV_TREND 70%/30% partial exit math (legacy 60%/40% preserved):
+  const isMeanRev = trade.strategyType === "MEAN_REV_TREND";
+  const tp1W = isMeanRev ? PRECISION_80_CONFIG.tp1Weight : DEMO_TP1_WEIGHT;
+  const tp2W = isMeanRev ? PRECISION_80_CONFIG.tp2Weight : DEMO_TP2_WEIGHT;
   let pnlPercent: number;
   if (trade.tp1Hit) {
     const tp1Pct = demoDirPctDiff(trade.direction, trade.entryPrice, trade.tp1Price);
     const remPct = demoDirPctDiff(trade.direction, trade.entryPrice, exitPrice);
-    pnlPercent = Number((DEMO_TP1_WEIGHT * tp1Pct + DEMO_TP2_WEIGHT * remPct).toFixed(2));
+    pnlPercent = Number((tp1W * tp1Pct + tp2W * remPct).toFixed(2));
   } else {
     pnlPercent = Number(demoDirPctDiff(trade.direction, trade.entryPrice, exitPrice).toFixed(2));
   }
@@ -454,18 +470,25 @@ export function evaluateOpenDemoTrades(
     }
 
     const isShort = trade.direction === "SHORT";
+    const isMeanRev = trade.strategyType === "MEAN_REV_TREND";
     const baseSl = trade.initialStopLossPrice ?? trade.stopLossPrice;
     const risk = Math.max(Math.abs(trade.entryPrice - baseSl), trade.entryPrice * 0.008);
 
-    const softProtectionSl = isShort
-      ? roundDemoPrice(trade.entryPrice + risk * 0.2)
-      : roundDemoPrice(trade.entryPrice - risk * 0.2);
+    const softProtectionSl = isMeanRev
+      ? isShort
+        ? roundDemoPrice(trade.entryPrice - risk * PRECISION_80_CONFIG.postTp1SlR)
+        : roundDemoPrice(trade.entryPrice + risk * PRECISION_80_CONFIG.postTp1SlR)
+      : isShort
+        ? roundDemoPrice(trade.entryPrice + risk * 0.2)
+        : roundDemoPrice(trade.entryPrice - risk * 0.2);
+    const trailTrigMult = isMeanRev ? PRECISION_80_CONFIG.trailTriggerR : 2.3;
+    const trailLockMult = isMeanRev ? PRECISION_80_CONFIG.trailLockR : 0.5;
     const trailTriggerPrice = isShort
-      ? trade.entryPrice - risk * 2.3
-      : trade.entryPrice + risk * 2.3;
+      ? trade.entryPrice - risk * trailTrigMult
+      : trade.entryPrice + risk * trailTrigMult;
     const trailStep2Sl = isShort
-      ? roundDemoPrice(trade.entryPrice - risk * 0.5)
-      : roundDemoPrice(trade.entryPrice + risk * 0.5);
+      ? roundDemoPrice(trade.entryPrice - risk * trailLockMult)
+      : roundDemoPrice(trade.entryPrice + risk * trailLockMult);
 
     const hitTp1Zone = isShort
       ? livePrice <= trade.tp1Price && livePrice > trade.takeProfitPrice
@@ -503,7 +526,11 @@ export function evaluateOpenDemoTrades(
 
     let closeStatus: DemoTradeStatus | null = null;
     let exitPrice = livePrice;
-    const maxHoldMs = trade.tradeMode === "SWING" ? MAX_HOLD_SWING_MS : MAX_HOLD_INTRADAY_MS;
+    const maxHoldMs = isMeanRev
+      ? PRECISION_80_CONFIG.maxHoldHours * 60 * 60 * 1000
+      : trade.tradeMode === "SWING"
+        ? MAX_HOLD_SWING_MS
+        : MAX_HOLD_INTRADAY_MS;
 
     if (hitTp2) {
       trade.tp1Hit = true;

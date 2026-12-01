@@ -39,3 +39,5 @@ services:
         value: "true"
       - key: NY_MACRO_ENABLED
         value: "true"
+      - key: LIVE_STRATEGY_PROFILE
+        value: PRECISION_80

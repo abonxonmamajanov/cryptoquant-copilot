@@ -24,7 +24,8 @@ const envSchema = z.object({
   OWNER_ONLY_MODE: z.string().optional().default("true"),
   SCOUT_MIN_QUOTE_VOLUME_24H: z.coerce.number().default(1_500_000),
   SCOUT_MAX_UNIVERSE: z.coerce.number().default(280),
-  SCOUT_WILDCARD_SLOTS: z.coerce.number().default(20)
+  SCOUT_WILDCARD_SLOTS: z.coerce.number().default(20),
+  LIVE_STRATEGY_PROFILE: z.enum(["PRECISION_80", "LEGACY_ALL"]).default("PRECISION_80")
 });
 
 export const env = envSchema.parse(process.env);
