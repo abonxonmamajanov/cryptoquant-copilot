@@ -3,14 +3,16 @@ import { env } from "../config/env";
 import {
   closeDemoTradeManually,
   getDemoPortfolioSummary,
-  openManualDemoTrade
+  openManualDemoTrade,
+  openManualRwaDemoTrade,
+  openManualSpot1dDemoTrade
 } from "./demoPortfolio.service";
 import { getLatestPipelineSnapshot } from "./pipeline.service";
 import { generatePortfolioPdfBuffer } from "./pdfReport.service";
 import { triggerPipelineRunNow } from "./scheduler.service";
 import { sendDailySummaryNow, sendWeeklySummaryNow } from "./dailyReport.service";
 import { analyzeTokenOnDemand } from "./tokenCheck.service";
-import { fetchMexcKlines, fetchMexcTickerPrice } from "./mexcClient.service";
+import { fetchMexcKlines, fetchMexcTicker24h, fetchMexcTickerPrice } from "./mexcClient.service";
 import { generate15mChartPng } from "./chartGenerator.service";
 import { runHistoricalBacktest } from "./backtest.service";
 import {
@@ -52,7 +54,7 @@ import {
   setRwaEnabled
 } from "./rwaStocks.service";
 import { triggerRwaScanNow } from "./rwaScheduler.service";
-import { getLatestSpot1dSnapshot } from "./spot1d.service";
+import { analyzeSpot1dKlines, getLatestSpot1dSnapshot } from "./spot1d.service";
 import { triggerSpot1dScanNow } from "./spot1dScheduler.service";
 import { fetchNyMacroSnapshot, formatNyMacroTelegramCard } from "./nyMacro.service";
 
@@ -79,15 +81,17 @@ function buildMainMenu(): InlineKeyboard {
     .text("📂 Ochiq savdolarim", "menu_positions")
     .row()
     .text("🔍 Oxirgi Signallar", "menu_signals")
+    .text("💎 1D Spot (/spot)", "menu_spot")
+    .row()
     .text("📈 Aksiyalar (/stocks)", "menu_stocks")
-    .row()
     .text("⚖️ Yo'nalish (/direction)", "menu_direction")
+    .row()
     .text("🔀 Rejim (/mode)", "menu_mode")
-    .row()
     .text("📄 PDF Hisobot", "menu_pdf")
-    .text("💎 Tariflar (Free/Pro/VIP)", "menu_plans")
     .row()
+    .text("💎 Tariflar (Free/Pro/VIP)", "menu_plans")
     .text("⚙️ Risk Profili", "menu_risk")
+    .row()
     .text("⚠️ Ogohlantirish", "menu_disclaimer");
 }
 
@@ -343,6 +347,116 @@ export function startTelegramBot(): void {
       }
     };
 
+    const handleManualSpot1dBuy = async (
+      ctx: {
+        reply: (text: string, other?: Record<string, unknown>) => Promise<unknown>;
+      },
+      rawSymbol: string,
+      amountUsd = 100
+    ) => {
+      const symbol = rawSymbol.toUpperCase().trim().endsWith("USDT")
+        ? rawSymbol.toUpperCase().trim()
+        : `${rawSymbol.toUpperCase().trim()}USDT`;
+      try {
+        let candidate = getLatestSpot1dSnapshot()?.candidates.find((c) => c.symbol === symbol) ?? null;
+        if (!candidate) {
+          const [ticker, klines1d] = await Promise.all([
+            fetchMexcTicker24h(symbol),
+            fetchMexcKlines(symbol, "1d", 250)
+          ]);
+          candidate = analyzeSpot1dKlines(symbol, klines1d, ticker.quoteVolume);
+        }
+        if (!candidate) {
+          // Graceful fallback to standard 15m/on-demand demo buy so user can always open their demo position
+          await handleManualBuy(ctx, symbol, amountUsd);
+          return;
+        }
+        const res = openManualSpot1dDemoTrade(candidate, amountUsd);
+        if (!res.ok || !res.trade) {
+          await ctx.reply(`⚠️ 1D Spot demo ochib bo'lmadi: ${res.error || "Xatolik"}`, {
+            parse_mode: "Markdown"
+          });
+          return;
+        }
+        const t = res.trade;
+        const summary = getDemoPortfolioSummary();
+        const kb = new InlineKeyboard()
+          .text("📂 Ochiq savdolarim", "menu_positions")
+          .text(`🔴 Yopish: ${t.symbol}`, `demo_close:${t.symbol}`)
+          .row()
+          .webApp("🖥️ Dashboard (Mini App)", getPublicAppUrl());
+
+        await ctx.reply(
+          [
+            `✅ *1D SPOT DEMO POZITSIYA OCHILDI*`,
+            ``,
+            `🪙 *Juftlik:* \`${t.symbol}\` (SPOT 1D Investor)`,
+            `💵 *Tikilgan hajm:* $${t.positionSizeUsd} | *Joriy balans:* $${summary.currentBalanceUsd.toFixed(2)}`,
+            `🎯 *Kirish (Entry):* \`${t.entryPrice}\``,
+            `✅ *TP1 (1:1):* \`${t.tp1Price}\``,
+            `✅ *TP2 (1:2 Asosiy):* \`${t.tp2Price}\``,
+            `🚀 *TP3 (1:3 Runner):* \`${t.tp3Price}\``,
+            `🛑 *Stop-Loss (SL):* \`${t.stopLossPrice}\``,
+            ``,
+            `_1D Spot demo pozitsiya har 60 soniyada avtomatik kuzatiladi (45 kun muddat)._`
+          ].join("\n"),
+          { parse_mode: "Markdown", reply_markup: kb }
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "1D Spot demo xatosi";
+        await ctx.reply(`❌ *${symbol}* 1D demo xaridida xatolik: ${msg}`, {
+          parse_mode: "Markdown"
+        });
+      }
+    };
+
+    const handleManualRwaBuy = async (
+      ctx: {
+        reply: (text: string, other?: Record<string, unknown>) => Promise<unknown>;
+      },
+      tickerRaw: string,
+      amountUsd = 100
+    ) => {
+      const clean = tickerRaw.trim().toUpperCase();
+      try {
+        const analysis = await analyzeRwaStock(clean);
+        const res = openManualRwaDemoTrade(analysis, amountUsd);
+        if (!res.ok || !res.trade) {
+          await ctx.reply(`⚠️ RWA demo ochib bo'lmadi: ${res.error || "Xatolik"}`, {
+            parse_mode: "Markdown"
+          });
+          return;
+        }
+        const t = res.trade;
+        const summary = getDemoPortfolioSummary();
+        const kb = new InlineKeyboard()
+          .text("📂 Ochiq savdolarim", "menu_positions")
+          .text(`🔴 Yopish: ${t.symbol}`, `demo_close:${t.symbol}`)
+          .row()
+          .webApp("🖥️ Dashboard (Mini App)", getPublicAppUrl());
+
+        await ctx.reply(
+          [
+            `✅ *RWA TOKEN-AKSIYA DEMO POZITSIYA OCHILDI*`,
+            ``,
+            `🏛️ *Aksiya:* *${analysis.canonicalTicker}* (\`${t.symbol}\` • ${t.direction === "SHORT" ? "SHORT 1x" : "LONG"})`,
+            `💵 *Tikilgan hajm:* $${t.positionSizeUsd} | *Joriy balans:* $${summary.currentBalanceUsd.toFixed(2)}`,
+            `🎯 *Kirish (Entry):* \`${t.entryPrice}\``,
+            `✅ *TP1:* \`${t.tp1Price}\` | ✅ *TP2:* \`${t.tp2Price}\` | 🚀 *TP3:* \`${t.tp3Price}\``,
+            `🛑 *Stop-Loss (SL):* \`${t.stopLossPrice}\``,
+            ``,
+            `_TP1/TP2/SL har 60 soniyada avtomatik kuzatiladi._`
+          ].join("\n"),
+          { parse_mode: "Markdown", reply_markup: kb }
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "RWA demo xatosi";
+        await ctx.reply(`❌ *${clean}* RWA demo ochishda xatolik: ${msg}`, {
+          parse_mode: "Markdown"
+        });
+      }
+    };
+
     bot.command("start", async (ctx) => {
       const uid = String(ctx.from?.id ?? "unknown");
       const user = upsertSubscriber(uid, ctx.from?.username ?? null, ctx.from?.first_name ?? null);
@@ -412,7 +526,9 @@ export function startTelegramBot(): void {
       });
     });
 
-    bot.command("spot", async (ctx) => {
+    const sendSpot1dOverview = async (ctx: {
+      reply: (text: string, other?: Record<string, unknown>) => Promise<unknown>;
+    }) => {
       try {
         await ctx.reply("🔭 *1D Spot Investor* skaneri tekshirilmoqda...", { parse_mode: "Markdown" });
         let snap = getLatestSpot1dSnapshot();
@@ -424,6 +540,7 @@ export function startTelegramBot(): void {
           `📊 *Tekshirilgan:* ${snap.scannedCount} ta ($4.5M+ likvid) | *Topilgan:* ${snap.signalsFound} ta`,
           ``
         ];
+        const kb = new InlineKeyboard();
         if (snap.candidates.length === 0) {
           lines.push(
             `_Hozircha 1D (EMA50 > EMA200, RSI 40–65, 1.5x hajm) shartiga to'liq mos koin topilmadi._`
@@ -433,13 +550,22 @@ export function startTelegramBot(): void {
             lines.push(
               `• *${c.symbol}* — Entry: \`${c.entryPrice}\` | TP1: \`${c.tp1Price}\` | TP2: \`${c.tp2Price}\` | SL: \`${c.stopLossPrice}\` (RSI ${c.rsi14}, Hajm ${c.volumeRatio15d}x)`
             );
+            kb.text(`🛒 Demo $100: ${c.symbol}`, `demo_buy_spot1d:${c.symbol}:100`)
+              .text(`💵 $50`, `demo_buy_spot1d:${c.symbol}:50`)
+              .row();
           }
         }
-        await ctx.reply(lines.join("\n"), { parse_mode: "Markdown", reply_markup: buildMainMenu() });
+        kb.text("📂 Ochiq savdolarim", "menu_positions")
+          .webApp("🖥️ Dashboard", getPublicAppUrl());
+        await ctx.reply(lines.join("\n"), { parse_mode: "Markdown", reply_markup: kb });
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Spot 1D xatosi";
         await ctx.reply(`❌ Spot 1D tekshiruvda xatolik: ${msg}`);
       }
+    };
+
+    bot.command("spot", async (ctx) => {
+      await sendSpot1dOverview(ctx);
     });
 
     bot.command("weekly", async (ctx) => {
@@ -673,8 +799,13 @@ export function startTelegramBot(): void {
         const analysis = await analyzeRwaStock(clean);
         const kb = new InlineKeyboard()
           .url("📈 TradingView (NASDAQ 15M)", analysis.tradingViewUrl)
+          .text("🔄 Jonli narx", `sig_refresh:${analysis.mexcSymbol}:${analysis.entryPrice}`)
           .row()
-          .text("📋 Barcha Aksiyalar (/stocks)", "menu_stocks");
+          .text("🛒 Demoda ochish ($100)", `demo_buy_rwa:${analysis.canonicalTicker}:100`)
+          .text("💵 $50", `demo_buy_rwa:${analysis.canonicalTicker}:50`)
+          .row()
+          .text("📂 Ochiq savdolar", "menu_positions")
+          .text("📋 Aksiyalar", "menu_stocks");
 
         await ctx.replyWithPhoto(
           new InputFile(analysis.chartPng, `${analysis.canonicalTicker}-rwa-15m.png`),
@@ -835,11 +966,30 @@ export function startTelegramBot(): void {
       await ctx.reply(text, { parse_mode: "Markdown", reply_markup: keyboard });
     });
 
+    bot.callbackQuery("menu_spot", async (ctx) => {
+      await ctx.answerCallbackQuery("1D Spot signallari yuklanmoqda...");
+      await sendSpot1dOverview(ctx);
+    });
+
     bot.callbackQuery(/^demo_buy:([A-Z0-9]+):([0-9.]+)$/, async (ctx) => {
       const symbol = ctx.match[1];
       const amount = Number(ctx.match[2]) || 100;
       await ctx.answerCallbackQuery(`${symbol} demoda sotib olinmoqda...`);
       await handleManualBuy(ctx, symbol, amount);
+    });
+
+    bot.callbackQuery(/^demo_buy_spot1d:([A-Z0-9]+):([0-9.]+)$/, async (ctx) => {
+      const symbol = ctx.match[1];
+      const amount = Number(ctx.match[2]) || 100;
+      await ctx.answerCallbackQuery(`${symbol} 1D Spot demoda ochilmoqda...`);
+      await handleManualSpot1dBuy(ctx, symbol, amount);
+    });
+
+    bot.callbackQuery(/^demo_buy_rwa:([A-Z0-9]{1,12}):([0-9.]+)$/, async (ctx) => {
+      const ticker = ctx.match[1];
+      const amount = Number(ctx.match[2]) || 100;
+      await ctx.answerCallbackQuery(`${ticker} RWA demoda ochilmoqda...`);
+      await handleManualRwaBuy(ctx, ticker, amount);
     });
 
     bot.callbackQuery(/^demo_close:([A-Z0-9]+)$/, async (ctx) => {
@@ -1111,6 +1261,7 @@ export function startTelegramBot(): void {
         { command: "rwa", description: "RWA avto-signallarni yoqish/o'chirish" },
         { command: "direction", description: "Yo'nalish (LONG / SHORT 1x / Ikkalasi)" },
         { command: "mode", description: "Rejim tanlash (Hybrid/Intraday/Swing)" },
+        { command: "buy", description: "Demoda sotib olish (/buy SOL 100)" },
         { command: "positions", description: "Ochiq demo savdolarim" },
         { command: "spot", description: "1D Spot Investor signallari" },
         { command: "macro", description: "SPX / DXY / US10Y jonli makro tahlil" },

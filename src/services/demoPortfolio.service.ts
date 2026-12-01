@@ -3,6 +3,8 @@ import path from "path";
 import { EvaluatedSignalRecord } from "./pipeline.service";
 import { PRECISION_80_CONFIG, TradeMode } from "../agents/technician.agent";
 import type { SignalStrategyType } from "../agents/criticRisk.agent";
+import type { Spot1dCandidate } from "./spot1d.service";
+import type { RwaStockAnalysisItem } from "./rwaStocks.service";
 import {
   getOptionalPrismaClient,
   loadKvStateFromDb,
@@ -106,6 +108,7 @@ const DEMO_TP1_WEIGHT = 0.6;
 const DEMO_TP2_WEIGHT = 0.4;
 const MAX_HOLD_INTRADAY_MS = 24 * 60 * 60 * 1000; // 24h expiry for intraday
 const MAX_HOLD_SWING_MS = 72 * 60 * 60 * 1000; // 72h expiry for swing
+const MAX_HOLD_SPOT_1D_MS = 45 * 24 * 60 * 60 * 1000; // 45d expiry for 1D Spot Investor
 
 function roundDemoPrice(price: number): number {
   if (!Number.isFinite(price) || price === 0) return 0;
@@ -422,6 +425,128 @@ export function openManualDemoTrade(
   return { ok: true, trade };
 }
 
+export function openManualSpot1dDemoTrade(
+  candidate: Spot1dCandidate,
+  customSizeUsd = 100
+): ManualTradeActionResult {
+  const symbol = candidate.symbol.toUpperCase().trim();
+  if (portfolioState.openTrades.some((t) => t.symbol === symbol)) {
+    return { ok: false, error: "Bu koin allaqachon ochiq pozitsiyada bor" };
+  }
+  if (portfolioState.currentBalanceUsd < 10) {
+    return {
+      ok: false,
+      error: `Demo balans yetarli emas ($${portfolioState.currentBalanceUsd.toFixed(2)} < $10)`
+    };
+  }
+  const parsed = Number(customSizeUsd);
+  if (!Number.isFinite(parsed) || parsed < 10 || parsed > portfolioState.currentBalanceUsd) {
+    return {
+      ok: false,
+      error: `Pozitsiya hajmi $10 dan $${portfolioState.currentBalanceUsd.toFixed(2)} gacha bo'lishi kerak`
+    };
+  }
+  const positionSizeUsd = Number(parsed.toFixed(2));
+  const trade: DemoTradeItem = {
+    id: `demo1d_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    symbol,
+    direction: "LONG",
+    exchange: "MEXC",
+    source: "MANUAL",
+    tradeMode: "SWING",
+    strategyType: "SPOT_1D",
+    entryPrice: candidate.entryPrice,
+    takeProfitPrice: candidate.tp2Price,
+    tp1Price: candidate.tp1Price,
+    tp2Price: candidate.tp2Price,
+    tp3Price: candidate.tp3Price,
+    stopLossPrice: candidate.stopLossPrice,
+    initialStopLossPrice: candidate.stopLossPrice,
+    tp1Hit: false,
+    breakevenActive: false,
+    trailingStep2Active: false,
+    convictionMultiplier: 1.5,
+    entryRsi: candidate.rsi14,
+    entryBtc1hPct: 0,
+    entrySpreadPct: 0.05,
+    slPostMortemReason: null,
+    riskRewardRatio: candidate.riskRewardRatio,
+    confidenceScore: 90,
+    positionSizeUsd,
+    status: "OPEN",
+    exitPrice: null,
+    pnlUsd: null,
+    pnlPercent: null,
+    openedAt: new Date().toISOString(),
+    closedAt: null
+  };
+  portfolioState.openTrades.push(trade);
+  persistState();
+  syncSignalToPostgresNonBlocking(trade, "APPROVED");
+  return { ok: true, trade };
+}
+
+export function openManualRwaDemoTrade(
+  item: RwaStockAnalysisItem,
+  customSizeUsd = 100
+): ManualTradeActionResult {
+  const symbol = item.mexcSymbol.toUpperCase().trim();
+  if (portfolioState.openTrades.some((t) => t.symbol === symbol)) {
+    return { ok: false, error: "Bu token-aksiya allaqachon ochiq pozitsiyada bor" };
+  }
+  if (portfolioState.currentBalanceUsd < 10) {
+    return {
+      ok: false,
+      error: `Demo balans yetarli emas ($${portfolioState.currentBalanceUsd.toFixed(2)} < $10)`
+    };
+  }
+  const parsed = Number(customSizeUsd);
+  if (!Number.isFinite(parsed) || parsed < 10 || parsed > portfolioState.currentBalanceUsd) {
+    return {
+      ok: false,
+      error: `Pozitsiya hajmi $10 dan $${portfolioState.currentBalanceUsd.toFixed(2)} gacha bo'lishi kerak`
+    };
+  }
+  const positionSizeUsd = Number(parsed.toFixed(2));
+  const direction: "LONG" | "SHORT" = item.direction === "SHORT" ? "SHORT" : "LONG";
+  const trade: DemoTradeItem = {
+    id: `demorwa_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    symbol,
+    direction,
+    exchange: "MEXC",
+    source: "MANUAL",
+    tradeMode: "INTRADAY",
+    entryPrice: item.entryPrice,
+    takeProfitPrice: item.tp2Price,
+    tp1Price: item.tp1Price,
+    tp2Price: item.tp2Price,
+    tp3Price: item.tp3Price,
+    stopLossPrice: item.stopLossPrice,
+    initialStopLossPrice: item.stopLossPrice,
+    tp1Hit: false,
+    breakevenActive: false,
+    trailingStep2Active: false,
+    convictionMultiplier: 1.0,
+    entryRsi: item.rsi14,
+    entryBtc1hPct: 0,
+    entrySpreadPct: item.spreadPct,
+    slPostMortemReason: null,
+    riskRewardRatio: item.riskRewardRatio,
+    confidenceScore: item.confidenceScore,
+    positionSizeUsd,
+    status: "OPEN",
+    exitPrice: null,
+    pnlUsd: null,
+    pnlPercent: null,
+    openedAt: new Date().toISOString(),
+    closedAt: null
+  };
+  portfolioState.openTrades.push(trade);
+  persistState();
+  syncSignalToPostgresNonBlocking(trade, "APPROVED");
+  return { ok: true, trade };
+}
+
 export function closeDemoTradeManually(
   tradeIdOrSymbol: string,
   livePrice: number
@@ -526,11 +651,14 @@ export function evaluateOpenDemoTrades(
 
     let closeStatus: DemoTradeStatus | null = null;
     let exitPrice = livePrice;
-    const maxHoldMs = isMeanRev
-      ? PRECISION_80_CONFIG.maxHoldHours * 60 * 60 * 1000
-      : trade.tradeMode === "SWING"
-        ? MAX_HOLD_SWING_MS
-        : MAX_HOLD_INTRADAY_MS;
+    const maxHoldMs =
+      trade.strategyType === "SPOT_1D"
+        ? MAX_HOLD_SPOT_1D_MS
+        : isMeanRev
+          ? PRECISION_80_CONFIG.maxHoldHours * 60 * 60 * 1000
+          : trade.tradeMode === "SWING"
+            ? MAX_HOLD_SWING_MS
+            : MAX_HOLD_INTRADAY_MS;
 
     if (hitTp2) {
       trade.tp1Hit = true;

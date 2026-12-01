@@ -1130,9 +1130,21 @@ async function dispatchRwaTelegramAlert(
 ): Promise<boolean> {
   if (!hasTelegramCredentials()) return false;
   try {
+    const safeEntry = Number.isFinite(item.entryPrice) ? String(item.entryPrice) : "0";
     const replyMarkup = {
       inline_keyboard: [
-        [{ text: "📈 TradingView (NASDAQ 15M)", url: item.tradingViewUrl }]
+        [
+          { text: "📈 TradingView (NASDAQ 15M)", url: item.tradingViewUrl },
+          { text: "🔄 Jonli narx", callback_data: `sig_refresh:${item.mexcSymbol}:${safeEntry}` }
+        ],
+        [
+          { text: "🛒 Demoda ochish ($100)", callback_data: `demo_buy_rwa:${item.canonicalTicker}:100` }
+        ],
+        [
+          { text: "💵 Demo $50", callback_data: `demo_buy_rwa:${item.canonicalTicker}:50` },
+          { text: "💰 Demo $150", callback_data: `demo_buy_rwa:${item.canonicalTicker}:150` },
+          { text: "📂 Ochiq savdolar", callback_data: "menu_positions" }
+        ]
       ]
     };
     const form = new FormData();

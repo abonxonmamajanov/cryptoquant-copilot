@@ -11,7 +11,7 @@ import { runFundamentalShield } from "./fundamental.service";
 import { loadKvStateFromDb, persistDualState, readJsonFileSafe, registerDbHydrator } from "./persistence.service";
 import { pushActivityLog } from "./activityLog.service";
 import { sendTelegramTextMessage } from "../agents/executive.agent";
-import { buildTradingViewMexcUrl } from "../utils/exchangeLinks";
+import { buildSpot1dSignalReplyMarkup } from "../utils/exchangeLinks";
 import { getCurrentTradingSession } from "../utils/tradingSession";
 import { hasActiveSignal, registerSpot1dSignal } from "./signalTracker.service";
 
@@ -98,10 +98,14 @@ export function getLatestSpot1dSnapshot(): Spot1dScanSnapshot | null {
 }
 
 function roundPrice(price: number): number {
-  if (price >= 100) return Number(price.toFixed(2));
-  if (price >= 1) return Number(price.toFixed(4));
-  if (price >= 0.01) return Number(price.toFixed(5));
-  return Number(price.toFixed(7));
+  if (!Number.isFinite(price) || price === 0) return 0;
+  const abs = Math.abs(price);
+  if (abs >= 100) return Number(price.toFixed(2));
+  if (abs >= 1) return Number(price.toFixed(4));
+  if (abs >= 0.01) return Number(price.toFixed(5));
+  if (abs >= 0.0001) return Number(price.toFixed(7));
+  if (abs >= 0.000001) return Number(price.toFixed(9));
+  return Number(price.toPrecision(5));
 }
 
 function calcEmaSeries(values: number[], period: number): number[] {
@@ -335,16 +339,7 @@ export async function runSpot1dScan(
       if (seenKeys[seenKey] || hasActiveSignal(c.symbol)) continue;
 
       const card = formatSpot1dTelegramCard(c);
-      const replyMarkup = {
-        inline_keyboard: [
-          [
-            {
-              text: "📈 TradingView (MEXC 1D)",
-              url: buildTradingViewMexcUrl(c.symbol, "60").replace("interval=60", "interval=D")
-            }
-          ]
-        ]
-      };
+      const replyMarkup = buildSpot1dSignalReplyMarkup(c.symbol, c.entryPrice);
       const sendRes = await sendTelegramTextMessage(card, null, replyMarkup);
       seenKeys[seenKey] = Date.now();
       saveSeenKeys();

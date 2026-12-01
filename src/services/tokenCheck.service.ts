@@ -165,6 +165,9 @@ async function computeTokenOnDemand(symbol: string): Promise<TokenCheckResult> {
     orderFlow
   );
 
+  const isMeanRev = criticRisk.strategyType === "MEAN_REV_TREND" || technician.isMeanRevTrend;
+  const tp1Split = isMeanRev ? "70% yopish → SL BE+" : "60% yopish";
+  const tp2Split = isMeanRev ? "30% asosiy" : "40% asosiy";
   const sizeMult = criticRisk.suggestedSizeMultiplier ?? 1.0;
   const caption = [
     `🔎 *CRYPTOQUANT-COPILOT* | ${modeHeader}`,
@@ -175,8 +178,8 @@ async function computeTokenOnDemand(symbol: string): Promise<TokenCheckResult> {
     `💰 *Tavsiya hajm:* ${sizeMult.toFixed(1)}x`,
     ``,
     `🎯 *Kirish (Entry):* \`${technician.entryPrice}\` (Zona: \`${entryZone}\`)`,
-    `✅ *TP1 (60% yopish):* \`${technician.tp1Price ?? technician.takeProfitPrice}\``,
-    `✅ *TP2 (40% asosiy):* \`${technician.tp2Price ?? technician.takeProfitPrice}\``,
+    `✅ *TP1 (${tp1Split}):* \`${technician.tp1Price ?? technician.takeProfitPrice}\``,
+    `✅ *TP2 (${tp2Split}):* \`${technician.tp2Price ?? technician.takeProfitPrice}\``,
     `🚀 *TP3 (Max runner):* \`${technician.tp3Price ?? technician.takeProfitPrice}\``,
     `🛑 *Stop-Loss (SL):* \`${technician.stopLossPrice}\``,
     `⚖️ *Risk / Foyda (R:R):* 1:${technician.riskRewardRatio}`,
