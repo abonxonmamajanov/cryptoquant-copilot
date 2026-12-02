@@ -694,9 +694,9 @@ export async function runTechnicianAgent(
 
   const isMeanRevTrend = isMeanRevLong || isMeanRevShort;
 
-  // Strict LONG vs SHORT (1x) qualification (Stage 8.1 BB Mean-Rev Priority + Legacy Pullback/Breakout)
-  const isBullishTrend =
-    isMeanRevLong ||
+  // Strict LONG vs SHORT (1x) qualification:
+  // Stage 8.1 priority: verified MEAN_REV_TREND LONG/SHORT NEVER gets hijacked by legacy EMA ribbon!
+  const isLegacyBullish =
     (ema9 > ema21 &&
       ema21 > ema50 &&
       ema21Rising &&
@@ -707,24 +707,27 @@ export async function runTechnicianAgent(
       stretchAboveEma21Pct <= 2.4) ||
     isCleanLongBreakout;
 
-  const isBearishTrend =
-    !isBullishTrend &&
-    (isMeanRevShort ||
-      (ema9 < ema21 &&
-        ema21 < ema50 &&
-        ema21Falling &&
-        entryPrice <= ema9 * 1.002 &&
-        rsi14 >= 40 &&
-        rsi14 <= 58 &&
-        adx14 >= 20 &&
-        stretchBelowEma21Pct <= 2.4) ||
+  const isLegacyBearish =
+    !isLegacyBullish &&
+    ((ema9 < ema21 &&
+      ema21 < ema50 &&
+      ema21Falling &&
+      entryPrice <= ema9 * 1.002 &&
+      rsi14 >= 40 &&
+      rsi14 <= 58 &&
+      adx14 >= 20 &&
+      stretchBelowEma21Pct <= 2.4) ||
       isCleanShortBreakdown);
 
-  const direction: SignalDirection = isBullishTrend
+  const direction: SignalDirection = isMeanRevLong
     ? "LONG"
-    : isBearishTrend
+    : isMeanRevShort
       ? "SHORT"
-      : "SKIP";
+      : isLegacyBullish
+        ? "LONG"
+        : isLegacyBearish
+          ? "SHORT"
+          : "SKIP";
 
   const setupType: SetupType =
     direction === "LONG"

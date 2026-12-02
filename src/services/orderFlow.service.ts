@@ -26,7 +26,9 @@ export interface OrderFlowReport {
 }
 
 const SPOOF_WAIT_MS = 2500;
-const SPOOF_SHRINK_THRESHOLD = 0.6; // >= 60% shrink without price dropping through level
+const SPOOF_SHRINK_THRESHOLD = 0.75; // >= 75% whale wall vanished without price touching level
+const SPOOF_MIN_WHALE_USD = 15_000; // Ignore tiny routine MM/retail quotes < $15k
+const SPOOF_WHALE_MULT = 4.0; // Must be >= 4x average top-40 level size to qualify as a whale wall
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -92,63 +94,63 @@ function computeWeightedObi(
 function findSpoofBidWall(
   book: MexcOrderBook,
   midPrice: number
-): { price: number | null; usd: number } {
-  if (midPrice <= 0) return { price: null, usd: 0 };
-  const minPrice = midPrice * 0.98; // within -2.0% of mid-price
+): { price: number | null; usd: number; isWhaleWall: boolean } {
+  if (midPrice <= 0) return { price: null, usd: 0, isWhaleWall: false };
+  // Scan ONLY top 40 levels within -1.5% so Snapshot 2 (100 levels) never truncates the wall off the bottom!
+  const minPrice = midPrice * 0.985;
+  const topBids = book.bids.slice(0, 40);
   let bestPrice: number | null = null;
   let bestUsd = 0;
+  let sumUsd = 0;
+  let count = 0;
 
-  for (const [price, qty] of book.bids) {
-    if (price < minPrice || price > midPrice) continue;
+  for (const [price, qty] of topBids) {
+    if (!Number.isFinite(price) || !Number.isFinite(qty) || price <= 0 || qty <= 0) continue;
     const usd = price * qty;
+    sumUsd += usd;
+    count++;
+    if (price < minPrice || price > midPrice) continue;
     if (usd > bestUsd) {
       bestUsd = usd;
       bestPrice = price;
     }
   }
 
-  if (bestPrice === null && book.bids.length > 0) {
-    for (const [price, qty] of book.bids.slice(0, 50)) {
-      const usd = price * qty;
-      if (usd > bestUsd) {
-        bestUsd = usd;
-        bestPrice = price;
-      }
-    }
-  }
-
-  return { price: bestPrice, usd: Math.round(bestUsd) };
+  const avgUsd = count > 0 ? sumUsd / count : 0;
+  const isWhaleWall =
+    bestPrice !== null && bestUsd >= Math.max(SPOOF_MIN_WHALE_USD, avgUsd * SPOOF_WHALE_MULT);
+  return { price: bestPrice, usd: Math.round(bestUsd), isWhaleWall };
 }
 
 function findSpoofAskWall(
   book: MexcOrderBook,
   midPrice: number
-): { price: number | null; usd: number } {
-  if (midPrice <= 0) return { price: null, usd: 0 };
-  const maxPrice = midPrice * 1.02; // within +2.0% of mid-price
+): { price: number | null; usd: number; isWhaleWall: boolean } {
+  if (midPrice <= 0) return { price: null, usd: 0, isWhaleWall: false };
+  // Scan ONLY top 40 levels within +1.5% so Snapshot 2 (100 levels) never truncates the wall off the top!
+  const maxPrice = midPrice * 1.015;
+  const topAsks = book.asks.slice(0, 40);
   let bestPrice: number | null = null;
   let bestUsd = 0;
+  let sumUsd = 0;
+  let count = 0;
 
-  for (const [price, qty] of book.asks) {
-    if (price < midPrice || price > maxPrice) continue;
+  for (const [price, qty] of topAsks) {
+    if (!Number.isFinite(price) || !Number.isFinite(qty) || price <= 0 || qty <= 0) continue;
     const usd = price * qty;
+    sumUsd += usd;
+    count++;
+    if (price < midPrice || price > maxPrice) continue;
     if (usd > bestUsd) {
       bestUsd = usd;
       bestPrice = price;
     }
   }
 
-  if (bestPrice === null && book.asks.length > 0) {
-    for (const [price, qty] of book.asks.slice(0, 50)) {
-      const usd = price * qty;
-      if (usd > bestUsd) {
-        bestUsd = usd;
-        bestPrice = price;
-      }
-    }
-  }
-
-  return { price: bestPrice, usd: Math.round(bestUsd) };
+  const avgUsd = count > 0 ? sumUsd / count : 0;
+  const isWhaleWall =
+    bestPrice !== null && bestUsd >= Math.max(SPOOF_MIN_WHALE_USD, avgUsd * SPOOF_WHALE_MULT);
+  return { price: bestPrice, usd: Math.round(bestUsd), isWhaleWall };
 }
 
 /**
@@ -230,7 +232,7 @@ function findMajorAskWall(
 }
 
 function measureBidLiquidityNearLevel(book: MexcOrderBook, targetPrice: number): number {
-  const tolerance = targetPrice * 0.0008; // ±0.08% tick cluster
+  const tolerance = targetPrice * 0.0015; // ±0.15% tick cluster (prevents normal 1-2 tick MM shifts flagging spoof)
   let sumUsd = 0;
   for (const [price, qty] of book.bids) {
     if (Math.abs(price - targetPrice) <= tolerance) {
@@ -241,7 +243,7 @@ function measureBidLiquidityNearLevel(book: MexcOrderBook, targetPrice: number):
 }
 
 function measureAskLiquidityNearLevel(book: MexcOrderBook, targetPrice: number): number {
-  const tolerance = targetPrice * 0.0008; // ±0.08% tick cluster
+  const tolerance = targetPrice * 0.0015; // ±0.15% tick cluster
   let sumUsd = 0;
   for (const [price, qty] of book.asks) {
     if (Math.abs(price - targetPrice) <= tolerance) {
@@ -294,38 +296,44 @@ export async function runOrderFlowAnalysis(
     let spoofReasonUz: string | null = null;
     let spoofChecked = false;
 
-    const canCheckBid = directionHint !== "SHORT" && spoofBid.price !== null && spoofBid.usd > 0;
-    const canCheckAsk = directionHint !== "LONG" && spoofAsk.price !== null && spoofAsk.usd > 0;
+    const canCheckBid = directionHint !== "SHORT" && spoofBid.price !== null && spoofBid.isWhaleWall;
+    const canCheckAsk = directionHint !== "LONG" && spoofAsk.price !== null && spoofAsk.isWhaleWall;
 
-    if (enableSpoofCheck && (canCheckBid || canCheckAsk)) {
-      try {
-        await sleep(SPOOF_WAIT_MS);
-        const book2 = await fetchMexcOrderBook(symbol, 50);
-        const midPrice2 = getMidPrice(book2);
+    if (enableSpoofCheck) {
+      if (canCheckBid || canCheckAsk) {
+        try {
+          await sleep(SPOOF_WAIT_MS);
+          // Match Snapshot 1 depth (100 levels) so walls never vanish artificially due to depth truncation!
+          const book2 = await fetchMexcOrderBook(symbol, 100);
+          const midPrice2 = getMidPrice(book2);
+          spoofChecked = true;
+
+          // Check fake Bid wall (traps LONGs) if price did NOT drop through the bid wall
+          if (canCheckBid && spoofBid.price !== null && midPrice2 > spoofBid.price) {
+            const remainingBidUsd = measureBidLiquidityNearLevel(book2, spoofBid.price);
+            const shrinkRatio = spoofBid.usd > 0 ? 1 - remainingBidUsd / spoofBid.usd : 0;
+            if (shrinkRatio >= SPOOF_SHRINK_THRESHOLD) {
+              isSpoofingDetected = true;
+              spoofReasonUz = `Soxta xaridor devori (Bid Spoofing) aniqlandi (@ ${spoofBid.price}, -${Math.round(shrinkRatio * 100)}% yo'qoldi)`;
+            }
+          }
+
+          // Check fake Ask wall (traps SHORTs) if price did NOT rise through the ask wall
+          if (!isSpoofingDetected && canCheckAsk && spoofAsk.price !== null && midPrice2 < spoofAsk.price) {
+            const remainingAskUsd = measureAskLiquidityNearLevel(book2, spoofAsk.price);
+            const shrinkRatio = spoofAsk.usd > 0 ? 1 - remainingAskUsd / spoofAsk.usd : 0;
+            if (shrinkRatio >= SPOOF_SHRINK_THRESHOLD) {
+              isSpoofingDetected = true;
+              spoofReasonUz = `Soxta sotuvchi devori (Ask Spoofing) aniqlandi (@ ${spoofAsk.price}, -${Math.round(shrinkRatio * 100)}% yo'qoldi)`;
+            }
+          }
+        } catch {
+          // Graceful degradation if Snapshot 2 times out
+          spoofChecked = false;
+        }
+      } else {
+        // No anomalous whale wall exists in top-40 levels -> verified clean (no spoofing!)
         spoofChecked = true;
-
-        // Check fake Bid wall (traps LONGs) if price did NOT drop through the bid wall
-        if (canCheckBid && spoofBid.price !== null && midPrice2 > spoofBid.price) {
-          const remainingBidUsd = measureBidLiquidityNearLevel(book2, spoofBid.price);
-          const shrinkRatio = spoofBid.usd > 0 ? 1 - remainingBidUsd / spoofBid.usd : 0;
-          if (shrinkRatio >= SPOOF_SHRINK_THRESHOLD) {
-            isSpoofingDetected = true;
-            spoofReasonUz = `Soxta xaridor devori (Bid Spoofing) aniqlandi (@ ${spoofBid.price}, -${Math.round(shrinkRatio * 100)}% yo'qoldi)`;
-          }
-        }
-
-        // Check fake Ask wall (traps SHORTs) if price did NOT rise through the ask wall
-        if (!isSpoofingDetected && canCheckAsk && spoofAsk.price !== null && midPrice2 < spoofAsk.price) {
-          const remainingAskUsd = measureAskLiquidityNearLevel(book2, spoofAsk.price);
-          const shrinkRatio = spoofAsk.usd > 0 ? 1 - remainingAskUsd / spoofAsk.usd : 0;
-          if (shrinkRatio >= SPOOF_SHRINK_THRESHOLD) {
-            isSpoofingDetected = true;
-            spoofReasonUz = `Soxta sotuvchi devori (Ask Spoofing) aniqlandi (@ ${spoofAsk.price}, -${Math.round(shrinkRatio * 100)}% yo'qoldi)`;
-          }
-        }
-      } catch {
-        // Graceful degradation if Snapshot 2 times out
-        spoofChecked = false;
       }
     }
 
