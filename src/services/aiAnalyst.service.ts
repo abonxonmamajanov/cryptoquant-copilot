@@ -207,6 +207,46 @@ export async function generateNyMacroAiReport(data: {
   return { text: res.text, usedAi: res.usedAi };
 }
 
+export async function generateCoinWatchAiNote(ctx: {
+  symbol: string;
+  price: number;
+  changeFromAnchorPct: number;
+  eventsUz: string[];
+  trend1h: string;
+  trend4h: string;
+  rsi14: number;
+  adx14: number;
+  volumeSpike15m: number;
+  obiRatio: number;
+  takerBuyPct: number;
+  oiChange1hPct: number | null;
+  btcChange1hPct: number;
+}): Promise<{ text: string; usedAi: boolean }> {
+  const dirUz =
+    ctx.changeFromAnchorPct > 0.3 || (ctx.takerBuyPct >= 55 && ctx.obiRatio >= 1.2)
+      ? "o'sish (xaridorlar ustun)"
+      : ctx.changeFromAnchorPct < -0.3 || (ctx.takerBuyPct <= 45 && ctx.obiRatio <= 0.85)
+        ? "tushish (sotuv bosimi ustun)"
+        : "o'tish / muvozanat";
+  const oiNote =
+    typeof ctx.oiChange1hPct === "number"
+      ? `, OI 1s ${ctx.oiChange1hPct >= 0 ? "+" : ""}${ctx.oiChange1hPct}%`
+      : "";
+  const fallback = `${ctx.symbol} da ${dirUz} impulsi kuzatilmoqda (1H/4H: ${ctx.trend1h}/${ctx.trend4h}, RSI ${Math.round(ctx.rsi14)}, OBI ${ctx.obiRatio}x, Taker ${ctx.takerBuyPct}%${oiNote}). Katta timeframe va BTC (${ctx.btcChange1hPct >= 0 ? "+" : ""}${ctx.btcChange1hPct}%) tasdig'isiz shoshilinch kirishdan saqlaning.`;
+
+  const prompt = [
+    "Sen kriptovalyuta quant-tahlilchisisan. Foydalanuvchi kuzatuvga olgan koin bo'yicha yangi muhim o'zgarish aniqlandi:",
+    `Koin: ${ctx.symbol} | Narx: ${ctx.price} (tayanchdan: ${ctx.changeFromAnchorPct >= 0 ? "+" : ""}${ctx.changeFromAnchorPct.toFixed(2)}%)`,
+    `Hodisalar: ${ctx.eventsUz.join("; ")}`,
+    `Texnik: 1H=${ctx.trend1h}, 4H=${ctx.trend4h}, RSI15m=${ctx.rsi14}, ADX=${ctx.adx14}, Hajm=${ctx.volumeSpike15m}x`,
+    `Order-Flow: OBI=${ctx.obiRatio}x, TakerBuy=${ctx.takerBuyPct}%, OI_1h=${ctx.oiChange1hPct ?? "N/A"}%, BTC_1h=${ctx.btcChange1hPct}%`,
+    "O'zbek tilida juda lo'nda 2 ta gap bilan (Markdown belgilarisiz) nega narx o'sayotgani/tushayotgani va treyder nimaga e'tibor berishi kerakligini tushuntir."
+  ].join("\n");
+
+  const res = await callGeminiText(prompt, fallback, 220);
+  return { text: res.text, usedAi: res.usedAi };
+}
+
 function formatSigned(val: number | null): string {
   if (val === null || !Number.isFinite(val)) return "0.00";
   return `${val >= 0 ? "+" : ""}${val.toFixed(2)}`;

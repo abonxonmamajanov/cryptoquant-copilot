@@ -34,6 +34,12 @@ import {
   upsertSubscriber
 } from "./subscription.service";
 import { addPriceAlert, listPriceAlerts, removePriceAlert } from "./priceAlert.service";
+import {
+  addWatchedCoin,
+  isCoinWatched,
+  listWatchedCoins,
+  removeWatchedCoin
+} from "./coinWatch.service";
 import { calculatePositionRisk } from "../utils/tradingSession";
 import {
   formatUpcomingNewsTelegramText,
@@ -81,17 +87,18 @@ function buildMainMenu(): InlineKeyboard {
     .text("📂 Ochiq savdolarim", "menu_positions")
     .row()
     .text("🔍 Oxirgi Signallar", "menu_signals")
+    .text("👁️ Kuzatuv (/watch)", "menu_watch")
+    .row()
     .text("💎 1D Spot (/spot)", "menu_spot")
-    .row()
     .text("📈 Aksiyalar (/stocks)", "menu_stocks")
+    .row()
     .text("⚖️ Yo'nalish (/direction)", "menu_direction")
-    .row()
     .text("🔀 Rejim (/mode)", "menu_mode")
+    .row()
     .text("📄 PDF Hisobot", "menu_pdf")
-    .row()
     .text("💎 Tariflar (Free/Pro/VIP)", "menu_plans")
-    .text("⚙️ Risk Profili", "menu_risk")
     .row()
+    .text("⚙️ Risk Profili", "menu_risk")
     .text("⚠️ Ogohlantirish", "menu_disclaimer");
 }
 
@@ -282,10 +289,27 @@ export function startTelegramBot(): void {
     ) => {
       try {
         const result = await analyzeTokenOnDemand(rawSymbol);
-        const replyMarkup = buildTelegramSignalReplyMarkup(
+        const baseMarkup = buildTelegramSignalReplyMarkup(
           result.record.scout.symbol,
           result.record.technician.entryPrice
         );
+        const alreadyWatched = isCoinWatched(result.record.scout.symbol);
+        const replyMarkup = {
+          inline_keyboard: [
+            ...baseMarkup.inline_keyboard,
+            [
+              alreadyWatched
+                ? {
+                    text: `🔕 Kuzatuvdan olish (${result.record.scout.symbol})`,
+                    callback_data: `watch_remove:${result.record.scout.symbol}`
+                  }
+                : {
+                    text: `👁️ 24/7 Kuzatuvga olish (${result.record.scout.symbol})`,
+                    callback_data: `watch_add:${result.record.scout.symbol}`
+                  }
+            ]
+          ]
+        };
         await ctx.replyWithPhoto(new InputFile(result.chartPng, `${result.symbol}-15m.png`), {
           caption: result.caption,
           parse_mode: "Markdown",
@@ -461,9 +485,140 @@ export function startTelegramBot(): void {
       const uid = String(ctx.from?.id ?? "unknown");
       const user = upsertSubscriber(uid, ctx.from?.username ?? null, ctx.from?.first_name ?? null);
       await ctx.reply(
-        `Assalomu alaykum, *${user.firstName || "Treyder"}*! 👋\n\n*CryptoQuant-Copilot* — 5 ta mustaqil agentdan iborat MEXC Spot kripto-signal tizimiga xush kelibsiz.\n_"${BRAND_MOTTO}"_\n\n📌 Tarif: *${user.tier}* | Risk: *${user.riskProfile}* | Rejim: *${getActiveSignalMode()}*\n🔎 Koin tekshirish: \`SOL\`, \`BTC\` yoki \`/check HYPE\`\n🛒 Demo xarid: \`/buy SOL 100\` | 📂 Ochiq savdolar: \`/positions\`\n🔔 Narx eslatma: \`/alert BTC 95000\` | 🧮 Risk kalkulyator: \`/calc 500 2 100 96\``,
+        `Assalomu alaykum, *${user.firstName || "Treyder"}*! 👋\n\n*CryptoQuant-Copilot* — 5 ta mustaqil agentdan iborat MEXC Spot kripto-signal tizimiga xush kelibsiz.\n_"${BRAND_MOTTO}"_\n\n📌 Tarif: *${user.tier}* | Risk: *${user.riskProfile}* | Rejim: *${getActiveSignalMode()}*\n🔎 Koin tekshirish: \`SOL\`, \`BTC\` yoki \`/check HYPE\`\n👁️ 24/7 Shaxsiy Radar: \`/watch PEPE\` yoki \`/watch SOL 2\` | \`/watchlist\`\n🛒 Demo xarid: \`/buy SOL 100\` | 📂 Ochiq savdolar: \`/positions\`\n🔔 Narx eslatma: \`/alert BTC 95000\` | 🧮 Risk kalkulyator: \`/calc 500 2 100 96\``,
         { parse_mode: "Markdown", reply_markup: buildMainMenu() }
       );
+    });
+
+    const sendWatchlistOverview = async (ctx: {
+      reply: (text: string, other?: Record<string, unknown>) => Promise<unknown>;
+    }) => {
+      const items = listWatchedCoins();
+      if (items.length === 0) {
+        await ctx.reply(
+          [
+            `👁️ *SHAXSIY KOIN RADARI BO'SH*`,
+            ``,
+            `Istalgan MEXC kriptosini 24/7 kuzatuvga qo'shish:`,
+            `• \`/watch SOL\` — standart *±2.5%* sezgirlik bilan`,
+            `• \`/watch PEPE 2\` — har *±2%* harakatda darhol xabar`,
+            ``,
+            `_Bot 60s da keskin harakat va Support/Resistance buzilishini, har 15m da esa 1H/4H trend, RSI 30/70, 2x hajm, Kitlar OBI/OI va Precision-80 kirish shartini kuzatadi._`
+          ].join("\n"),
+          { parse_mode: "Markdown", reply_markup: buildMainMenu() }
+        );
+        return;
+      }
+
+      const kb = new InlineKeyboard();
+      const lines = [
+        `👁️ *SHAXSIY KOIN RADARI (${items.length}/8 ta faol)*`,
+        ``
+      ];
+      for (const w of items) {
+        const diff =
+          w.anchorPrice > 0 ? ((w.lastPrice - w.anchorPrice) / w.anchorPrice) * 100 : 0;
+        const sign = diff >= 0 ? "+" : "";
+        const icon = diff >= 0 ? "🟢" : "🔴";
+        lines.push(
+          `${icon} *${w.symbol}* — \`${w.lastPrice}\` (${sign}${diff.toFixed(2)}% | chegara ±${w.moveThresholdPct}%)`,
+          `  • 1H/4H: ${w.lastTrend1h}/${w.lastTrend4h} | RSI: ${w.lastRsi14} | OBI: ${w.lastObiRatio}x | S/R: \`${w.lastSupport}\`/\`${w.lastResistance}\``,
+          ``
+        );
+        kb.text(`🔎 ${w.symbol}`, `watch_check:${w.symbol}`)
+          .text(`🛒 $100`, `demo_buy:${w.symbol}:100`)
+          .text(`🔕`, `watch_remove:${w.symbol}`)
+          .row();
+      }
+      kb.text("📂 Ochiq savdolarim", "menu_positions")
+        .webApp("🖥️ Dashboard", getPublicAppUrl());
+
+      await ctx.reply(lines.join("\n"), { parse_mode: "Markdown", reply_markup: kb });
+    };
+
+    const handleAddWatch = async (
+      ctx: {
+        reply: (text: string, other?: Record<string, unknown>) => Promise<unknown>;
+        replyWithPhoto: (photo: InputFile, other?: Record<string, unknown>) => Promise<unknown>;
+      },
+      rawSym: string,
+      thresholdPct?: number
+    ) => {
+      try {
+        await ctx.reply(`👁️ *${rawSym.toUpperCase()}* 5-Agent tahlili va 24/7 radarga ulanmoqda...`, {
+          parse_mode: "Markdown"
+        });
+        const res = await addWatchedCoin(rawSym, thresholdPct);
+        if (!res.ok || !res.item || !res.passportCaption) {
+          await ctx.reply(`❌ ${res.error || "Koin kuzatuvga qo'shilmadi."}`, {
+            parse_mode: "Markdown"
+          });
+          return;
+        }
+        pushActivityLog(
+          "WATCH",
+          "INFO",
+          `Yangi koin radarga qo'shildi: ${res.item.symbol} (±${res.item.moveThresholdPct}%) @ ${res.item.lastPrice}`
+        );
+        if (res.chartPng) {
+          await ctx.replyWithPhoto(new InputFile(res.chartPng, `${res.item.symbol}-watch-15m.png`), {
+            caption: res.passportCaption,
+            parse_mode: "Markdown",
+            reply_markup: res.replyMarkup
+          });
+        } else {
+          await ctx.reply(res.passportCaption, {
+            parse_mode: "Markdown",
+            reply_markup: res.replyMarkup
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Koin topilmadi";
+        await ctx.reply(`❌ *${rawSym.toUpperCase()}* kuzatuvga qo'shishda xatolik: ${msg}`, {
+          parse_mode: "Markdown"
+        });
+      }
+    };
+
+    bot.command("watch", async (ctx) => {
+      const parts = (ctx.match || "").trim().split(/\s+/).filter(Boolean);
+      if (parts.length === 0) {
+        await sendWatchlistOverview(ctx);
+        return;
+      }
+      const rawSym = parts[0];
+      const pct = parts[1] ? Number(parts[1]) : undefined;
+      if (parts[1] && (!Number.isFinite(pct) || (pct ?? 0) <= 0)) {
+        await ctx.reply("❌ Foiz sezgirligi musbat son bo'lishi kerak. Masalan: `/watch PEPE 2`", {
+          parse_mode: "Markdown"
+        });
+        return;
+      }
+      await handleAddWatch(ctx, rawSym, pct);
+    });
+
+    bot.command("watchlist", async (ctx) => {
+      await sendWatchlistOverview(ctx);
+    });
+
+    bot.command("unwatch", async (ctx) => {
+      const rawSym = (ctx.match || "").trim();
+      if (!rawSym) {
+        await ctx.reply("🔕 Foydalanish: `/unwatch PEPE` (yoki `/watchlist` orqali tugmadan o'chiring)", {
+          parse_mode: "Markdown"
+        });
+        return;
+      }
+      const res = removeWatchedCoin(rawSym);
+      if (!res.ok) {
+        await ctx.reply(`⚠️ ${res.error || "Koin topilmadi"}`, { parse_mode: "Markdown" });
+        return;
+      }
+      pushActivityLog("WATCH", "INFO", `Koin radardan olib tashlandi: ${res.symbol}`);
+      await ctx.reply(`🔕 *${res.symbol}* 24/7 kuzatuv radaridan olib tashlandi.`, {
+        parse_mode: "Markdown",
+        reply_markup: buildMainMenu()
+      });
     });
 
     bot.command("buy", async (ctx) => {
@@ -966,6 +1121,36 @@ export function startTelegramBot(): void {
       await ctx.reply(text, { parse_mode: "Markdown", reply_markup: keyboard });
     });
 
+    bot.callbackQuery("menu_watch", async (ctx) => {
+      await ctx.answerCallbackQuery("Kuzatuv radari yuklanmoqda...");
+      await sendWatchlistOverview(ctx);
+    });
+
+    bot.callbackQuery(/^watch_add:([A-Z0-9]+)$/, async (ctx) => {
+      const symbol = ctx.match[1];
+      await ctx.answerCallbackQuery(`${symbol} 24/7 radarga qo'shilmoqda...`);
+      await handleAddWatch(ctx, symbol);
+    });
+
+    bot.callbackQuery(/^watch_remove:([A-Z0-9]+)$/, async (ctx) => {
+      const symbol = ctx.match[1];
+      const res = removeWatchedCoin(symbol);
+      await ctx.answerCallbackQuery(res.ok ? `${symbol} radardan olindi` : "Ro'yxatda topilmadi");
+      if (res.ok) {
+        pushActivityLog("WATCH", "INFO", `Koin radardan olib tashlandi: ${symbol}`);
+        await ctx.reply(`🔕 *${symbol}* 24/7 kuzatuv radaridan olib tashlandi.`, {
+          parse_mode: "Markdown",
+          reply_markup: buildMainMenu()
+        });
+      }
+    });
+
+    bot.callbackQuery(/^watch_check:([A-Z0-9]+)$/, async (ctx) => {
+      const symbol = ctx.match[1];
+      await ctx.answerCallbackQuery(`${symbol} jonli 5-Agent tahlili...`);
+      await handleTokenCheck(ctx, symbol);
+    });
+
     bot.callbackQuery("menu_spot", async (ctx) => {
       await ctx.answerCallbackQuery("1D Spot signallari yuklanmoqda...");
       await sendSpot1dOverview(ctx);
@@ -1255,6 +1440,9 @@ export function startTelegramBot(): void {
     bot.api
       .setMyCommands([
         { command: "start", description: "Bosh menyu va Dashboard" },
+        { command: "watch", description: "Koinni 24/7 radarga qo'shish (/watch SOL 2)" },
+        { command: "watchlist", description: "Kuzatilayotgan koinlar ro'yxati" },
+        { command: "unwatch", description: "Koinni radardan olib tashlash (/unwatch SOL)" },
         { command: "scan", description: "5-agent jonli skanerlash" },
         { command: "stocks", description: "AQSh Token-Aksiyalar (MEXC Ondo/RWA)" },
         { command: "stock", description: "Aksiya tahlili (/stock NVDA)" },

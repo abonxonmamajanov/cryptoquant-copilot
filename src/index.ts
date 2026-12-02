@@ -62,6 +62,7 @@ import {
 } from "./services/newsShield.service";
 import { getRecentActivityLogs, pushActivityLog } from "./services/activityLog.service";
 import { addPriceAlert, listPriceAlerts, removePriceAlert } from "./services/priceAlert.service";
+import { addWatchedCoin, listWatchedCoins, removeWatchedCoin } from "./services/coinWatch.service";
 import {
   getCircuitBreakerStatus as getWallStreetCircuitBreakerStatus,
   getUnifiedCircuitBreakerStatus
@@ -125,6 +126,7 @@ app.use(
     "/api/portfolio/buy",
     "/api/portfolio/close",
     "/api/alerts",
+    "/api/watch",
     "/api/rwa/check",
     "/api/rwa/toggle"
   ],
@@ -150,8 +152,10 @@ app.get("/health", (_req, res) => {
     stage: "stage-6.2-dual-direction-1x-short",
     stage8: "stage-8.0-production-quant-engine",
     stage8_1: "stage-8.1-precision80-verified",
+    stage8_2: "stage-8.2-smart-coin-radar",
     strategyProfile: env.LIVE_STRATEGY_PROFILE,
     status: "ok",
+    coinWatchCount: listWatchedCoins().length,
     activeDirectionFilter: getActiveDirectionFilter(),
     telegramBotRunning: isTelegramBotRunning(),
     subscribersCount: getSubscriberCount(),
@@ -339,6 +343,44 @@ app.post("/api/alerts", async (req, res) => {
 app.delete("/api/alerts/:id", (req, res) => {
   const removed = removePriceAlert(String(req.params.id || ""));
   res.status(200).json({ ok: removed, alerts: listPriceAlerts() });
+});
+
+app.get("/api/watch", (_req, res) => {
+  res.status(200).json({ ok: true, count: listWatchedCoins().length, coins: listWatchedCoins() });
+});
+
+app.post("/api/watch", async (req, res) => {
+  try {
+    const rawSymbol = String(req.body?.symbol || "").trim();
+    const rawThreshold = req.body?.thresholdPct ?? req.body?.moveThresholdPct;
+    const threshold =
+      rawThreshold !== undefined && rawThreshold !== null && rawThreshold !== ""
+        ? Number(rawThreshold)
+        : undefined;
+    if (!isSafeSymbolInput(rawSymbol)) {
+      res.status(400).json({ ok: false, error: "Noto'g'ri yoki ruxsat etilmagan koin belgisi." });
+      return;
+    }
+    const result = await addWatchedCoin(rawSymbol, threshold);
+    if (!result.ok || !result.item) {
+      res.status(400).json({ ok: false, error: result.error || "Koin radarga qo'shilmadi." });
+      return;
+    }
+    pushActivityLog("WATCH", "INFO", `API orqali radarga qo'shildi: ${result.item.symbol} (±${result.item.moveThresholdPct}%)`);
+    res.status(200).json({ ok: true, item: result.item, coins: listWatchedCoins() });
+  } catch {
+    res.status(400).json({ ok: false, error: "Koinni kuzatuvga qo'shishda xatolik." });
+  }
+});
+
+app.delete("/api/watch/:symbol", (req, res) => {
+  const rawSymbol = String(req.params.symbol || "").trim();
+  if (!isSafeSymbolInput(rawSymbol)) {
+    res.status(400).json({ ok: false, error: "Noto'g'ri koin belgisi." });
+    return;
+  }
+  const result = removeWatchedCoin(rawSymbol);
+  res.status(result.ok ? 200 : 404).json({ ...result, coins: listWatchedCoins() });
 });
 
 app.get("/api/macro/news", (_req, res) => {

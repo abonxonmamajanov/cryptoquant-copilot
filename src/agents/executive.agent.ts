@@ -416,6 +416,65 @@ export async function sendTelegramPdfReport(
   }
 }
 
+export async function sendTelegramPhotoBuffer(
+  photoPng: Buffer,
+  filename: string,
+  caption: string,
+  replyMarkup?: Record<string, unknown>,
+  targetChatId?: string
+): Promise<TelegramSendResult> {
+  const chatId = (targetChatId || env.TELEGRAM_CHANNEL_ID || "").trim();
+  if (!isConfiguredSecret(env.TELEGRAM_BOT_TOKEN) || !isConfiguredSecret(chatId)) {
+    return {
+      mode: "DRY_RUN",
+      sent: false,
+      telegramMessageId: null
+    };
+  }
+
+  const attemptPhoto = async (useMarkdown: boolean): Promise<TelegramSendResult | null> => {
+    const form = new FormData();
+    form.append("chat_id", chatId);
+    form.append("caption", useMarkdown ? caption : caption.replace(/[*_`]/g, ""));
+    if (useMarkdown) form.append("parse_mode", "Markdown");
+    if (replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
+    form.append(
+      "photo",
+      new Blob([new Uint8Array(photoPng)], { type: "image/png" }),
+      filename
+    );
+
+    const response = await fetch(
+      `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`,
+      {
+        method: "POST",
+        body: form,
+        signal: AbortSignal.timeout(15000)
+      }
+    );
+    if (!response.ok) return null;
+    let msgId: number | null = null;
+    try {
+      const json = (await response.json()) as { result?: { message_id?: number } };
+      if (typeof json?.result?.message_id === "number") msgId = json.result.message_id;
+    } catch {
+      // Non-fatal
+    }
+    return { mode: "LIVE_TELEGRAM", sent: true, telegramMessageId: msgId };
+  };
+
+  try {
+    const mdRes = await attemptPhoto(true);
+    if (mdRes) return mdRes;
+    const plainRes = await attemptPhoto(false);
+    if (plainRes) return plainRes;
+  } catch {
+    // Fallback to text below
+  }
+
+  return sendTelegramTextMessage(caption, null, replyMarkup, chatId);
+}
+
 export async function runExecutiveAgent(
   scout: ScoutCandidate,
   tech: TechnicalAnalysisResult,

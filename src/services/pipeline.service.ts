@@ -23,6 +23,7 @@ import {
   formatTp1BreakevenCard,
   formatTradeClosedCard,
   runExecutiveAgent,
+  sendTelegramPhotoBuffer,
   sendTelegramTextMessage
 } from "../agents/executive.agent";
 import {
@@ -58,6 +59,7 @@ import {
   SignalMilestoneAlert
 } from "./signalTracker.service";
 import { evaluatePriceAlerts } from "./priceAlert.service";
+import { evaluateWatchedCoinsDeep, evaluateWatchedCoinsFast } from "./coinWatch.service";
 import { pushActivityLog } from "./activityLog.service";
 import { getActiveNewsShield } from "./newsShield.service";
 import { generateSlPostMortemAi } from "./aiAnalyst.service";
@@ -235,6 +237,13 @@ export async function runFastMonitorCycle(
       `Narx eslatmasi ishga tushdi: ${pa.alert.symbol} ${pa.alert.direction} ${pa.alert.targetPrice} (jonli: ${pa.livePrice})`
     );
     await sendTelegramTextMessage(pa.telegramText).catch(() => {});
+  }
+
+  // 1d. Stage 8.2: 60s Fast Smart Coin Radar (0 extra API calls — ±X% move & S/R breakout)
+  const fastWatchAlerts = evaluateWatchedCoinsFast(priceMap);
+  for (const wa of fastWatchAlerts) {
+    pushActivityLog("WATCH", wa.severity, wa.summaryLog);
+    await sendTelegramTextMessage(wa.telegramCaption, null, wa.replyMarkup).catch(() => {});
   }
 
   return {
@@ -498,6 +507,26 @@ export async function runFiveAgentPipeline(scoutOptions?: ScoutScanOptions): Pro
         `Signal yuborildi: ${candidate.symbol} (${technician.direction === "SHORT" ? "SHORT 1x" : "LONG"} • ${criticRisk.strategyType ?? finalTradeMode}) | Entry ${technician.entryPrice} | SL ${technician.stopLossPrice} | msgId=${executive.telegramMessageId ?? "DRY"}`
       );
     }
+  }
+
+  // 4b. Stage 8.2: 15m Deep 5-Agent Smart Coin Radar (only runs if user has watched coins)
+  try {
+    const deepWatchAlerts = await evaluateWatchedCoinsDeep();
+    for (const wa of deepWatchAlerts) {
+      pushActivityLog("WATCH", wa.severity, wa.summaryLog);
+      if (wa.chartPng) {
+        await sendTelegramPhotoBuffer(
+          wa.chartPng,
+          `${wa.symbol}-watch-15m.png`,
+          wa.telegramCaption,
+          wa.replyMarkup
+        ).catch(() => {});
+      } else {
+        await sendTelegramTextMessage(wa.telegramCaption, null, wa.replyMarkup).catch(() => {});
+      }
+    }
+  } catch {
+    // Non-fatal: never interrupt core 5-Agent pipeline
   }
 
   const longCandidates = records.filter(

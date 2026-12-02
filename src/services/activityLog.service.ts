@@ -10,7 +10,8 @@ export interface ActivityLogEntry {
     | "TRACKER"
     | "ALERT"
     | "NEWS"
-    | "SPOT_1D";
+    | "SPOT_1D"
+    | "WATCH";
   level: "INFO" | "SUCCESS" | "WARN" | "ALERT";
   message: string;
 }
