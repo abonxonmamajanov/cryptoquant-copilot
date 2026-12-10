@@ -10,10 +10,9 @@ import { resilientHttpsAgent } from "./marketHealth.service";
 // =============================================================================
 
 const FALLBACK_MODELS = [
+  "gemini-3.5-flash-lite",
   "gemini-3-flash-preview",
-  "gemini-2.5-flash",
-  "gemini-2.0-flash",
-  "gemini-2.0-flash-lite"
+  "gemini-3.1-flash-lite-preview"
 ];
 
 export function isGeminiConfigured(): boolean {
@@ -23,7 +22,8 @@ export function isGeminiConfigured(): boolean {
 }
 
 function getModelCandidates(): string[] {
-  const primary = (process.env.GEMINI_MODEL || env.GEMINI_MODEL || "gemini-3-flash-preview").trim();
+  const primary = (process.env.GEMINI_MODEL || env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+  // Always keep fast, active Gemini 3.5/3.1 Flash Lite models in the automatic fallback chain
   const list = [primary, ...FALLBACK_MODELS];
   return Array.from(new Set(list.filter(Boolean)));
 }
@@ -33,10 +33,7 @@ function buildGeminiEndpoints(model: string, apiKey: string): string[] {
   const k = encodeURIComponent(apiKey);
   const aiStudioUrl = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${k}`;
   const vertexExpressUrl = `https://aiplatform.googleapis.com/v1/publishers/google/models/${m}:generateContent?key=${k}`;
-  // Vertex Express API keys start with "AQ." -> prefer Vertex Express endpoint first, then AI Studio fallback
-  return apiKey.startsWith("AQ.")
-    ? [vertexExpressUrl, aiStudioUrl]
-    : [aiStudioUrl, vertexExpressUrl];
+  return [aiStudioUrl, vertexExpressUrl];
 }
 
 export async function callGeminiText(
