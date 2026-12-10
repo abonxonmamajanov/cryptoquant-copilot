@@ -19,11 +19,11 @@ const STABLECOIN_BASES = new Set([
 const LEVERAGED_SUFFIXES = ["3L", "3S", "5L", "5S", "2L", "2S", "UP", "DOWN", "BULL", "BEAR"];
 const BLOCKED_BASE_SUBSTRINGS = ["GOLD", "PAXG", "XAUT", "USOON"];
 
-// Stage 8.0 Dynamic Broad Funnel defaults ($1.5M+ TOP 280 + 20 Wildcards = up to 300 coins)
-const MIN_QUOTE_VOLUME_24H = Math.max(500_000, env.SCOUT_MIN_QUOTE_VOLUME_24H || 1_500_000);
-const WILDCARD_MIN_QUOTE_VOLUME_24H = 500_000;
+// Stage 9.0 Broad Precision Funnel defaults ($500K+ Primary + 35 Wildcards down to $250K = ~70-85 liquid MEXC coins)
+const MIN_QUOTE_VOLUME_24H = Math.max(250_000, env.SCOUT_MIN_QUOTE_VOLUME_24H || 500_000);
+const WILDCARD_MIN_QUOTE_VOLUME_24H = 250_000;
 const MAX_UNIVERSE_PRIMARY = Math.max(40, Math.min(400, env.SCOUT_MAX_UNIVERSE || 280));
-const WILDCARD_SLOTS = Math.max(0, Math.min(50, env.SCOUT_WILDCARD_SLOTS ?? 20));
+const WILDCARD_SLOTS = Math.max(0, Math.min(60, env.SCOUT_WILDCARD_SLOTS ?? 35));
 const SCOUT_CONCURRENCY = 8;
 const COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes per symbol
 const KLINES_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -338,10 +338,13 @@ export async function runScoutScan(
             ? "SHORT"
             : null;
 
-        // Stage 8.1 Primary Verified Pre-filter: BB(20, 1.85) Mean-Reversion-in-Trend (81.7% 90-day WR)
+        // Stage 9.0 Tiered Precision Pre-filter:
+        // - Tier-1 (>=$1.5M): BB(20, 1.70), ADX 1H/4H >= 15 (80.2% WR, +32% signals)
+        // - Tier-2 ($250K-$1.5M): stricter BB(20, 1.85), ADX 1H/4H >= 17, ATR <= 2.2%
         const quickRsi = calcQuickRsi14(closes, 14);
-        const bbCurr = calcQuickBb(closes, 20, 1.85);
-        const bbPrev = calcQuickBb(closes.slice(0, Math.max(1, closes.length - 1)), 20, 1.85);
+        const bbMultForTier = ticker.quoteVolume >= 1_500_000 ? 1.7 : 1.85;
+        const bbCurr = calcQuickBb(closes, 20, bbMultForTier);
+        const bbPrev = calcQuickBb(closes.slice(0, Math.max(1, closes.length - 1)), 20, bbMultForTier);
         const abs24h = Math.abs(ticker.priceChangePercent);
 
         const quickMeanRevLong =

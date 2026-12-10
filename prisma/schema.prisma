@@ -15,6 +15,7 @@ enum SignalDirection {
 }
 
 enum SignalStrategy {
+  MEAN_REV_TREND
   PULLBACK_RECLAIM
   RALLY_REJECTION
   CLEAN_BREAKOUT

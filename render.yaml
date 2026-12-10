@@ -30,11 +30,11 @@ services:
       - key: GEMINI_MODEL
         value: gemini-3-flash-preview
       - key: SCOUT_MIN_QUOTE_VOLUME_24H
-        value: "1500000"
+        value: "500000"
       - key: SCOUT_MAX_UNIVERSE
         value: "280"
       - key: SCOUT_WILDCARD_SLOTS
-        value: "20"
+        value: "35"
       - key: SPOT_1D_ENABLED
         value: "true"
       - key: NY_MACRO_ENABLED

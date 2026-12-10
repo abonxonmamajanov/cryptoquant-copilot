@@ -3,6 +3,7 @@ import path from "path";
 import { EvaluatedSignalRecord } from "./pipeline.service";
 import { PRECISION_80_CONFIG, TradeMode } from "../agents/technician.agent";
 import type { SignalStrategyType } from "../agents/criticRisk.agent";
+import { SPOT_1D_CONFIG } from "../config/spot1d.config";
 import type { Spot1dCandidate } from "./spot1d.service";
 import type { RwaStockAnalysisItem } from "./rwaStocks.service";
 import {
@@ -108,7 +109,7 @@ const DEMO_TP1_WEIGHT = 0.6;
 const DEMO_TP2_WEIGHT = 0.4;
 const MAX_HOLD_INTRADAY_MS = 24 * 60 * 60 * 1000; // 24h expiry for intraday
 const MAX_HOLD_SWING_MS = 72 * 60 * 60 * 1000; // 72h expiry for swing
-const MAX_HOLD_SPOT_1D_MS = 45 * 24 * 60 * 60 * 1000; // 45d expiry for 1D Spot Investor
+const MAX_HOLD_SPOT_1D_MS = SPOT_1D_CONFIG.maxHoldDays * 24 * 60 * 60 * 1000; // 21d expiry for 1D Spot Pro
 
 function roundDemoPrice(price: number): number {
   if (!Number.isFinite(price) || price === 0) return 0;
@@ -323,10 +324,19 @@ function applyClosedTradePnl(
   status: DemoTradeStatus,
   now = Date.now()
 ): void {
-  // Stage 8.1 MEAN_REV_TREND 70%/30% partial exit math (legacy 60%/40% preserved):
+  // Stage 8.1/9.0 MEAN_REV_TREND & SPOT_1D 70%/30% partial exit math (legacy 60%/40% preserved):
   const isMeanRev = trade.strategyType === "MEAN_REV_TREND";
-  const tp1W = isMeanRev ? PRECISION_80_CONFIG.tp1Weight : DEMO_TP1_WEIGHT;
-  const tp2W = isMeanRev ? PRECISION_80_CONFIG.tp2Weight : DEMO_TP2_WEIGHT;
+  const isSpot1d = trade.strategyType === "SPOT_1D";
+  const tp1W = isSpot1d
+    ? SPOT_1D_CONFIG.tp1Weight
+    : isMeanRev
+      ? PRECISION_80_CONFIG.tp1Weight
+      : DEMO_TP1_WEIGHT;
+  const tp2W = isSpot1d
+    ? SPOT_1D_CONFIG.tp2Weight
+    : isMeanRev
+      ? PRECISION_80_CONFIG.tp2Weight
+      : DEMO_TP2_WEIGHT;
   let pnlPercent: number;
   if (trade.tp1Hit) {
     const tp1Pct = demoDirPctDiff(trade.direction, trade.entryPrice, trade.tp1Price);
@@ -596,18 +606,31 @@ export function evaluateOpenDemoTrades(
 
     const isShort = trade.direction === "SHORT";
     const isMeanRev = trade.strategyType === "MEAN_REV_TREND";
+    const isSpot1d = trade.strategyType === "SPOT_1D";
+    const isPrecisionExit = isMeanRev || isSpot1d;
     const baseSl = trade.initialStopLossPrice ?? trade.stopLossPrice;
     const risk = Math.max(Math.abs(trade.entryPrice - baseSl), trade.entryPrice * 0.008);
 
-    const softProtectionSl = isMeanRev
+    const postTp1Mult = isSpot1d
+      ? SPOT_1D_CONFIG.postTp1SlR
+      : PRECISION_80_CONFIG.postTp1SlR;
+    const softProtectionSl = isPrecisionExit
       ? isShort
-        ? roundDemoPrice(trade.entryPrice - risk * PRECISION_80_CONFIG.postTp1SlR)
-        : roundDemoPrice(trade.entryPrice + risk * PRECISION_80_CONFIG.postTp1SlR)
+        ? roundDemoPrice(trade.entryPrice - risk * postTp1Mult)
+        : roundDemoPrice(trade.entryPrice + risk * postTp1Mult)
       : isShort
         ? roundDemoPrice(trade.entryPrice + risk * 0.2)
         : roundDemoPrice(trade.entryPrice - risk * 0.2);
-    const trailTrigMult = isMeanRev ? PRECISION_80_CONFIG.trailTriggerR : 2.3;
-    const trailLockMult = isMeanRev ? PRECISION_80_CONFIG.trailLockR : 0.5;
+    const trailTrigMult = isSpot1d
+      ? SPOT_1D_CONFIG.trailTriggerR
+      : isMeanRev
+        ? PRECISION_80_CONFIG.trailTriggerR
+        : 2.3;
+    const trailLockMult = isSpot1d
+      ? SPOT_1D_CONFIG.trailLockR
+      : isMeanRev
+        ? PRECISION_80_CONFIG.trailLockR
+        : 0.5;
     const trailTriggerPrice = isShort
       ? trade.entryPrice - risk * trailTrigMult
       : trade.entryPrice + risk * trailTrigMult;

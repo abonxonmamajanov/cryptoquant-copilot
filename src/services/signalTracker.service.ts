@@ -11,6 +11,7 @@ import {
 } from "./persistence.service";
 import type { SignalStrategyType } from "../agents/criticRisk.agent";
 import { PRECISION_80_CONFIG } from "../agents/technician.agent";
+import { SPOT_1D_CONFIG } from "../config/spot1d.config";
 import type { Spot1dCandidate } from "./spot1d.service";
 
 export type TrackedSignalOutcome =
@@ -171,7 +172,7 @@ const DATA_DIR = path.join(process.cwd(), "data");
 const TRACKER_FILE = path.join(DATA_DIR, "tracked_signals.json");
 const MAX_HOLD_INTRADAY_MS = 24 * 60 * 60 * 1000;
 const MAX_HOLD_SWING_MS = 5 * 24 * 60 * 60 * 1000;
-const MAX_HOLD_SPOT_1D_MS = 45 * 24 * 60 * 60 * 1000;
+const MAX_HOLD_SPOT_1D_MS = SPOT_1D_CONFIG.maxHoldDays * 24 * 60 * 60 * 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_HISTORY_RETAINED = 500;
@@ -529,11 +530,21 @@ export function evaluateTrackedSignals(
 
     const isShort = sig.direction === "SHORT";
     const isMeanRev = sig.strategyType === "MEAN_REV_TREND";
-    const tp1W = isMeanRev ? PRECISION_80_CONFIG.tp1Weight : TP1_WEIGHT;
-    const tp2W = isMeanRev ? PRECISION_80_CONFIG.tp2Weight : TP2_WEIGHT;
-    const splitLabel = isMeanRev ? "70/30" : "60/40";
-    const tp1PctLabel = isMeanRev ? "70%" : "60%";
-    const remPctLabel = isMeanRev ? "30%" : "40%";
+    const isSpot1d = sig.strategyType === "SPOT_1D" || sig.tradeMode === "SPOT_1D";
+    const isPrecisionExit = isMeanRev || isSpot1d;
+    const tp1W = isSpot1d
+      ? SPOT_1D_CONFIG.tp1Weight
+      : isMeanRev
+        ? PRECISION_80_CONFIG.tp1Weight
+        : TP1_WEIGHT;
+    const tp2W = isSpot1d
+      ? SPOT_1D_CONFIG.tp2Weight
+      : isMeanRev
+        ? PRECISION_80_CONFIG.tp2Weight
+        : TP2_WEIGHT;
+    const splitLabel = isPrecisionExit ? "70/30" : "60/40";
+    const tp1PctLabel = isPrecisionExit ? "70%" : "60%";
+    const remPctLabel = isPrecisionExit ? "30%" : "40%";
     const dirLabel = isShort ? "SHORT 1x" : "LONG";
     const pnlPct = Number(dirPctDiff(sig.direction, sig.entryPrice, live).toFixed(2));
     const tp1Pct = dirPctDiff(sig.direction, sig.entryPrice, sig.tp1Price);
@@ -541,19 +552,30 @@ export function evaluateTrackedSignals(
     const tp3Pct = dirPctDiff(sig.direction, sig.entryPrice, sig.tp3Price);
     const risk = Math.max(Math.abs(sig.entryPrice - sig.initialStopLossPrice), sig.entryPrice * 0.008);
 
-    // Stage 8.1 MEAN_REV_TREND verified exit profile:
-    // - TP1 (70% @ 0.55R) -> moves remaining 30% SL to +0.03R (guaranteed BE+ profit lock)
+    // Stage 8.1/9.0 verified exit profiles (MEAN_REV_TREND & SPOT_1D Pro):
+    // - TP1 (70%) -> moves remaining 30% SL to BE+ (+0.03R / +0.05R profit lock)
     // - 1.00R triggers +0.45R trailing stop -> TP2 (30% @ 1.50R)
     // Legacy Stage 6.2 profile preserved for Pullback/Breakout: 60/40, -0.2R soft SL, 2.3R -> +0.5R trail
-    const softProtectionSl = isMeanRev
+    const postTp1Mult = isSpot1d
+      ? SPOT_1D_CONFIG.postTp1SlR
+      : PRECISION_80_CONFIG.postTp1SlR;
+    const softProtectionSl = isPrecisionExit
       ? isShort
-        ? roundTrackerPrice(sig.entryPrice - risk * PRECISION_80_CONFIG.postTp1SlR)
-        : roundTrackerPrice(sig.entryPrice + risk * PRECISION_80_CONFIG.postTp1SlR)
+        ? roundTrackerPrice(sig.entryPrice - risk * postTp1Mult)
+        : roundTrackerPrice(sig.entryPrice + risk * postTp1Mult)
       : isShort
         ? roundTrackerPrice(sig.entryPrice + risk * 0.2)
         : roundTrackerPrice(sig.entryPrice - risk * 0.2);
-    const trailTrigMult = isMeanRev ? PRECISION_80_CONFIG.trailTriggerR : 2.3;
-    const trailLockMult = isMeanRev ? PRECISION_80_CONFIG.trailLockR : 0.5;
+    const trailTrigMult = isSpot1d
+      ? SPOT_1D_CONFIG.trailTriggerR
+      : isMeanRev
+        ? PRECISION_80_CONFIG.trailTriggerR
+        : 2.3;
+    const trailLockMult = isSpot1d
+      ? SPOT_1D_CONFIG.trailLockR
+      : isMeanRev
+        ? PRECISION_80_CONFIG.trailLockR
+        : 0.5;
     const trailTriggerPrice = isShort
       ? sig.entryPrice - risk * trailTrigMult
       : sig.entryPrice + risk * trailTrigMult;
@@ -618,8 +640,8 @@ export function evaluateTrackedSignals(
       const tp1Rounded = Number(tp1Pct.toFixed(2));
       const slModeLabel = sig.trailingStep2Active
         ? `+${trailLockMult}R foyda himoyasiga (\`${sig.stopLossPrice}\`)`
-        : isMeanRev
-          ? `zararsiz+ (+0.03R BE+) himoyaga (\`${sig.stopLossPrice}\`)`
+        : isPrecisionExit
+          ? `zararsiz+ (+${postTp1Mult}R BE+) himoyaga (\`${sig.stopLossPrice}\`)`
           : `0.2R yumshoq himoyaga (\`${sig.stopLossPrice}\`)`;
       alerts.push({
         signal: sig,
@@ -664,7 +686,7 @@ export function evaluateTrackedSignals(
         const winSign = weightedPnl >= 0 ? "+" : "";
         const exitDesc = sig.trailingStep2Active
           ? `+${trailLockMult}R TRAILING FOYDA`
-          : `TP1 ${tp1PctLabel} FOYDA + ${isMeanRev ? "BE+" : "HIMOYA"}`;
+          : `TP1 ${tp1PctLabel} FOYDA + ${isPrecisionExit ? "BE+" : "HIMOYA"}`;
         alerts.push({
           signal: sig,
           eventType: sig.status === "TP1_HIT" ? "TP1_HIT" : "BREAKEVEN",
@@ -853,10 +875,11 @@ export function getWeeklySignalReport(now = Date.now()): SignalWeeklyReport {
     });
 
   const stratOrder: SignalStrategyType[] = [
+    "MEAN_REV_TREND",
+    "SPOT_1D",
     "PULLBACK_RECLAIM",
     "RALLY_REJECTION",
-    "CLEAN_BREAKOUT",
-    "SPOT_1D"
+    "CLEAN_BREAKOUT"
   ];
   const byStrategy: StrategyBreakdownItem[] = stratOrder
     .filter((k) => stratMap.has(k))

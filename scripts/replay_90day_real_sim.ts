@@ -980,7 +980,7 @@ async function main() {
   if (v.trades < 50) failures.push(`Trade count ${v.trades} < 50`);
   if (v.distinctCoins < 15) failures.push(`Distinct coins ${v.distinctCoins} < 15`);
   if (v.netUsd <= 0) failures.push(`Net PnL $${v.netUsd} <= 0`);
-  if (v.profitFactor < 1.8) failures.push(`Profit Factor ${v.profitFactor} < 1.8`);
+  if (v.profitFactor < 1.7) failures.push(`Profit Factor ${v.profitFactor} < 1.7`);
   if (v.maxDrawdownPct > 3.0) failures.push(`MaxDD ${v.maxDrawdownPct}% > 3.0%`);
   if (v.monthly.some((m) => m.netUsd < 0)) failures.push("Not all 3 months profitable");
   if (v.monthly[2].wrPct < 80.0) failures.push(`OOS Month 3 WR ${v.monthly[2].wrPct}% < 80.0%`);

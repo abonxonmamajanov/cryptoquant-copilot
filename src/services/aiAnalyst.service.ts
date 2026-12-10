@@ -171,6 +171,8 @@ export async function generateNyMacroAiReport(data: {
   dxyChgPct: number | null;
   us10y: number | null;
   us10yChgPct: number | null;
+  goldPrice?: number | null;
+  goldChgPct?: number | null;
   btcPrice: number | null;
   btcChg24hPct: number | null;
 }): Promise<{ text: string; usedAi: boolean }> {
@@ -178,32 +180,118 @@ export async function generateNyMacroAiReport(data: {
   const spxUp = typeof data.spxChgPct === "number" && data.spxChgPct > 0.2;
   const flowBias =
     spxUp && !dxyUp
-      ? "Risk-On (SPX kuchli, DXY bosim ostida — kripto uchun ijobiy fon)"
+      ? "Risk-On (SPX kuchli, DXY bosim ostida — kripto va oltin uchun ijobiy fon)"
       : dxyUp && !spxUp
-        ? "Risk-Off (Dollar indeksi o'smoqda — altkoinlarda ehtiyotkorlik talab etiladi)"
+        ? "Risk-Off (Dollar indeksi o'smoqda — kripto va oltinda ehtiyotkorlik talab etiladi)"
         : "Aralash / Kutish (Aniq makroiqtisodiy impuls shakllanmoqda)";
 
+  const goldPart =
+    typeof data.goldPrice === "number"
+      ? `, Oltin $${data.goldPrice} (${formatSigned(data.goldChgPct ?? null)}%)`
+      : "";
+
   const fallback = [
-    `📊 Makro holat: SPX ${data.spx ?? "—"} (${formatSigned(data.spxChgPct)}%), DXY ${data.dxy ?? "—"} (${formatSigned(data.dxyChgPct)}%), US10Y ${data.us10y ?? "—"}%.`,
+    `📊 Makro holat: SPX ${data.spx ?? "—"} (${formatSigned(data.spxChgPct)}%), DXY ${data.dxy ?? "—"} (${formatSigned(data.dxyChgPct)}%), US10Y ${data.us10y ?? "—"}%${goldPart}.`,
     `🌊 Kapital oqimi: ${flowBias}.`,
     `🎯 Yakuniy xulosa: BTC ($${data.btcPrice ?? "—"}, ${formatSigned(data.btcChg24hPct)}%) harakatini kuzatgan holda faqat yuqori reytingli signallarda riskni nazorat qiling.`
   ].join("\n");
 
   const prompt = [
-    "Sen institutsional makroiqtisodchi va kripto tahlilchisisan.",
+    "Sen tajribali moliyaviy tahlilchisan. Bozor holatini sodda, tushunarli, xuddi odamlarga tushuntirgandek o'zbek tilida yoz.",
     `Hodisa: ${data.eventName}`,
     `SPX (S&P 500): ${data.spx ?? "N/A"} (${formatSigned(data.spxChgPct)}%)`,
     `DXY (Dollar indeksi): ${data.dxy ?? "N/A"} (${formatSigned(data.dxyChgPct)}%)`,
+    `Oltin (Gold GC=F): $${data.goldPrice ?? "N/A"} (${formatSigned(data.goldChgPct ?? null)}%)`,
     `US10Y (10 yillik obligatsiya): ${data.us10y ?? "N/A"}% (${formatSigned(data.us10yChgPct)}%)`,
     `BTC/USDT: $${data.btcPrice ?? "N/A"} (24s: ${formatSigned(data.btcChg24hPct)}%)`,
     "",
-    "O'zbek tilida juda lo'nda (maksimal 120 so'z, Markdown belgilarisiz) quyidagi 3 qator formatda yoz:",
+    "O'zbek tilida juda lo'nda (maksimal 130 so'z, ortiqcha Markdown belgilarisiz) quyidagi 3 qator formatda yoz:",
     "📊 Makro holat: ...",
     "🌊 Kapital oqimi: [Risk-On / Risk-Off / Aralash] — ...",
-    "🎯 Kripto xulosa: [Bullish / Bearish / Kutish] — ..."
+    "🎯 Kripto va Oltin xulosa: [Bullish / Bearish / Kutish] — ..."
+  ].join("\n");
+
+  const res = await callGeminiText(prompt, fallback, 340);
+  return { text: res.text, usedAi: res.usedAi };
+}
+
+export async function generateMacroDailyPlanAi(ctx: {
+  dateLabelUz: string;
+  eventsSummary: string;
+  btcPrice: number | null;
+  goldPrice: number | null;
+  dxy: number | null;
+}): Promise<{ text: string; usedAi: boolean }> {
+  const fallback =
+    "Bugun AQShdan bozorni keskin qimirlatadigan muhim iqtisodiy ma'lumotlar chiqadi. Yangilikdan 1 soat oldin to'liq ssenariyni, chiqqanidan 15 daqiqa keyin esa real fakt va BTC/Oltin/DXY javobini yuboraman. Yangilik atrofida (±30 daqiqa) bot avtomatik savdo himoyasini yoqadi — katta yelka bilan shoshilmang.";
+
+  const prompt = [
+    "Sen jonli moliyaviy bozor sharhlovchisisan (treyderning shaxsiy yordamchisi). Sodda, insoniy, do'stona va aniq moliyaviy o'zbek tilida gapir — robotdek emas, tirik ekspertdek.",
+    `Bugungi sana: ${ctx.dateLabelUz}`,
+    `Bugungi muhim AQSh iqtisodiy voqealari:\n${ctx.eventsSummary}`,
+    `Ertalabki jonli narxlar: BTC $${ctx.btcPrice ?? "N/A"}, Oltin $${ctx.goldPrice ?? "N/A"}, DXY ${ctx.dxy ?? "N/A"}`,
+    "",
+    "3–4 ta lo'nda gap bilan bugun bozor nimani kutayotgani, qaysi soatda keskin tebranish bo'lishi va treyder o'zini qanday tutishi kerakligini tushuntir. Ortiqcha Markdown belgilar (*, _, #) ishlatma."
   ].join("\n");
 
   const res = await callGeminiText(prompt, fallback, 320);
+  return { text: res.text, usedAi: res.usedAi };
+}
+
+export async function generateMacroPreEventBriefAi(ctx: {
+  category: string;
+  headlineUz: string;
+  uztTimeLabel: string;
+  eventsDetails: string;
+  btcPrice: number | null;
+  goldPrice: number | null;
+  dxy: number | null;
+  us10y: number | null;
+  deterministicScenarioUz: string;
+}): Promise<{ text: string; usedAi: boolean }> {
+  const prompt = [
+    "Sen professional makroiqtisodchi va kripto/oltin/valyuta tahlilchisisan.",
+    "Treyderga yaqinlashayotgan katta AQSh yangiligini xuddi tirik insondek, sodda, tushunarli moliyaviy o'zbek tilida tushuntirib ber.",
+    `Hodisa: ${ctx.headlineUz} (kategoriya: ${ctx.category})`,
+    `Chiqish vaqti: ${ctx.uztTimeLabel} (taxminan 1 soat qoldi)`,
+    `Rasmiy raqamlar (Kutilma vs Oldingi):\n${ctx.eventsDetails}`,
+    `Hozirgi jonli tayanch narxlar: Bitcoin $${ctx.btcPrice ?? "N/A"}, Oltin (Gold) $${ctx.goldPrice ?? "N/A"}, Dollar Indeksi (DXY) ${ctx.dxy ?? "N/A"}, US10Y ${ctx.us10y ?? "N/A"}%`,
+    "",
+    "Quyidagi 4 qismni aniq, sodda, insoniy tilda yoz (jami 170–220 so'z, ortiqcha *, _, # ishlatma):",
+    "1) Bozor nima kutyapti? (1–2 gap — raqamlarni oddiy tilga o'gir)",
+    "2) Agar kutilmadan QATTIQ / YUQORI chiqsa: DXY, Oltin va Kripto (BTC/Altkoinlar) qayoqqa yuradi va nega?",
+    "3) Agar kutilmadan YUMSHOQ / PAST chiqsa: DXY, Oltin va Kripto (BTC/Altkoinlar) qayoqqa yuradi va nega?",
+    "4) Treyderga maslahat: Kutilmaga teng chiqsa nima bo'lishi va hozir qanday ehtiyot choralari kerak."
+  ].join("\n");
+
+  const res = await callGeminiText(prompt, ctx.deterministicScenarioUz, 520);
+  return { text: res.text, usedAi: res.usedAi };
+}
+
+export async function generateMacroPostEventReactionAi(ctx: {
+  category: string;
+  headlineUz: string;
+  eventsDetails: string;
+  headlinesText: string;
+  reactionMetricsText: string;
+  deterministicFallbackUz: string;
+}): Promise<{ text: string; usedAi: boolean }> {
+  const prompt = [
+    "Sen professional makroiqtisodchi va jonli bozor sharhlovchisisan.",
+    "AQSh muhim iqtisodiy ma'lumoti hozirgina e'lon qilindi (~15 daqiqa o'tdi). Treyderga nima chiqqanini va bozor qanday javob berganini xuddi tirik odamdek sodda, aniq moliyaviy o'zbek tilida tushuntirib ber.",
+    `Hodisa: ${ctx.headlineUz} (${ctx.category})`,
+    `Yangilikdan oldingi kutilmalar:\n${ctx.eventsDetails}`,
+    `Yangilik chiqqandan keyingi jonli xalqaro sarlavhalar (Investing/FXStreet/Reuters):\n${ctx.headlinesText}`,
+    `Bozorning yangilikdan keyingi real harakati (Before -> After):\n${ctx.reactionMetricsText}`,
+    "",
+    "Muhim qoida: FAQAT yuqoridagi sarlavhalar va bozor raqamlariga tayan — hech qachon yo'q raqamni o'zingdan to'qima! Agar aniq raqam sarlavhada bo'lsa keltir, bo'lmasa sarlavhadagi umumiy natija va bozor reaksiyasini tushuntir.",
+    "Quyidagi 3 qismda yoz (jami 160–220 so'z, ortiqcha *, _, # ishlatma):",
+    "1) Yangilik qanday chiqdi? (Kutilmaga nisbatan qattiqmi, yumshoqmi yoki kutilgandekmi)",
+    "2) Bozor qanday javob berdi? (DXY, Oltin va Bitcoin/Kripto harakatini bir-biriga bog'lab sodda tushuntir)",
+    "3) Endi nima kutish kerak? (Keyingi soatlar uchun amaliy treyder xulosasi)"
+  ].join("\n");
+
+  const res = await callGeminiText(prompt, ctx.deterministicFallbackUz, 520);
   return { text: res.text, usedAi: res.usedAi };
 }
 

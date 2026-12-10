@@ -96,6 +96,17 @@ export function runCriticRiskAgent(
     const isShort = tech.direction === "SHORT";
     const oiChange1h =
       typeof macro.openInterestChange1hPct === "number" ? macro.openInterestChange1hPct : null;
+    const isTier1Liquid =
+      scout.quoteVolume24hUsd >= PRECISION_80_CONFIG.midcapLiquidityFloorUsd;
+    const reqAdx1h = isTier1Liquid
+      ? PRECISION_80_CONFIG.minAdx1h
+      : PRECISION_80_CONFIG.midcapMinAdx1h;
+    const reqAdx4h = isTier1Liquid
+      ? PRECISION_80_CONFIG.minAdx4h
+      : PRECISION_80_CONFIG.midcapMinAdx4h;
+    const reqMaxAtrPct = isTier1Liquid
+      ? PRECISION_80_CONFIG.maxAtrPct
+      : PRECISION_80_CONFIG.midcapMaxAtrPct;
 
     if (tech.riskRewardRatio < 1.25) {
       rejectReasons.push(`Precision-80 R:R past (1:${tech.riskRewardRatio} < 1:1.25)`);
@@ -105,14 +116,14 @@ export function runCriticRiskAgent(
         `15m trend kuchi past (ADX ${tech.adx14} < ${PRECISION_80_CONFIG.minAdx15m})`
       );
     }
-    if (typeof macro.adx1h === "number" && macro.adx1h < PRECISION_80_CONFIG.minAdx1h) {
+    if (typeof macro.adx1h === "number" && macro.adx1h < reqAdx1h) {
       rejectReasons.push(
-        `1H trend kuchi past (1H ADX ${macro.adx1h} < ${PRECISION_80_CONFIG.minAdx1h})`
+        `1H trend kuchi past (1H ADX ${macro.adx1h} < ${reqAdx1h})`
       );
     }
-    if (typeof macro.adx4h === "number" && macro.adx4h < PRECISION_80_CONFIG.minAdx4h) {
+    if (typeof macro.adx4h === "number" && macro.adx4h < reqAdx4h) {
       rejectReasons.push(
-        `4H trend kuchi past (4H ADX ${macro.adx4h} < ${PRECISION_80_CONFIG.minAdx4h})`
+        `4H trend kuchi past (4H ADX ${macro.adx4h} < ${reqAdx4h})`
       );
     }
     if (scout.volumeSpikeRatio15m < PRECISION_80_CONFIG.minVolSpike15m) {
@@ -125,9 +136,9 @@ export function runCriticRiskAgent(
         `24s harakat haddan tashqari cho'zilgan (${scout.priceChange24hPct}% > ±${PRECISION_80_CONFIG.max24hChangeAbsPct}%)`
       );
     }
-    if (typeof tech.atrPct === "number" && tech.atrPct > PRECISION_80_CONFIG.maxAtrPct) {
+    if (typeof tech.atrPct === "number" && tech.atrPct > reqMaxAtrPct) {
       rejectReasons.push(
-        `Haddan tashqari 15m volatillik (ATR ${tech.atrPct}% > ${PRECISION_80_CONFIG.maxAtrPct}%)`
+        `Haddan tashqari 15m volatillik (ATR ${tech.atrPct}% > ${reqMaxAtrPct}%)`
       );
     }
     if (fundamental?.hardBlockReason) {

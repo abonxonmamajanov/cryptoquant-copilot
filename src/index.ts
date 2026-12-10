@@ -60,6 +60,12 @@ import {
   startMacroNewsCalendarScheduler,
   stopMacroNewsCalendarScheduler
 } from "./services/newsShield.service";
+import {
+  generateOnDemandMacroBriefPreview,
+  getMacroNewsBriefStatus,
+  startMacroNewsBriefScheduler,
+  stopMacroNewsBriefScheduler
+} from "./services/macroNewsBrief.service";
 import { getRecentActivityLogs, pushActivityLog } from "./services/activityLog.service";
 import { addPriceAlert, listPriceAlerts, removePriceAlert } from "./services/priceAlert.service";
 import { addWatchedCoin, listWatchedCoins, removeWatchedCoin } from "./services/coinWatch.service";
@@ -153,9 +159,11 @@ app.get("/health", (_req, res) => {
     stage8: "stage-8.0-production-quant-engine",
     stage8_1: "stage-8.1-precision80-verified",
     stage8_2: "stage-8.2-smart-coin-radar",
+    stage9_0: "stage-9.0-precision-spot1d-macro-intel",
     strategyProfile: env.LIVE_STRATEGY_PROFILE,
     status: "ok",
     coinWatchCount: listWatchedCoins().length,
+    macroNewsBrief: getMacroNewsBriefStatus(),
     activeDirectionFilter: getActiveDirectionFilter(),
     telegramBotRunning: isTelegramBotRunning(),
     subscribersCount: getSubscriberCount(),
@@ -386,8 +394,25 @@ app.delete("/api/watch/:symbol", (req, res) => {
 app.get("/api/macro/news", (_req, res) => {
   res.status(200).json({
     ...getActiveNewsShield(),
-    upcomingEvents: getUpcomingHighImpactNews()
+    upcomingEvents: getUpcomingHighImpactNews(),
+    briefing: getMacroNewsBriefStatus()
   });
+});
+
+app.get("/api/macro/brief", async (req, res) => {
+  try {
+    const rawMode = String(req.query.mode || "NEXT").toUpperCase();
+    const mode = rawMode === "LATEST" ? "LATEST" : "NEXT";
+    const preview = await generateOnDemandMacroBriefPreview(mode);
+    res.status(200).json({
+      ok: true,
+      mode,
+      status: getMacroNewsBriefStatus(),
+      ...preview
+    });
+  } catch {
+    res.status(500).json({ ok: false, error: "Makro brifing tayyorlashda xatolik." });
+  }
 });
 
 app.get("/api/backtest", async (req, res) => {
@@ -700,10 +725,11 @@ app.use(safeErrorHandler);
 if (require.main === module) {
   const server = app.listen(env.PORT, () => {
     console.log(
-      `[CryptoQuant-Copilot] Stage 8.0 (TOP-300 Broad Funnel + Breakout + 1D Spot + NY Macro + Auto News Shield + RWA) running on port ${env.PORT}`
+      `[CryptoQuant-Copilot] Stage 9.0 (Tiered Precision-80 + All-Weather 1D Spot Pro + Proactive Macro News Intel + Smart Coin Radar + RWA) running on port ${env.PORT}`
     );
     void hydrateAllStateFromDb().finally(() => {
       startMacroNewsCalendarScheduler();
+      startMacroNewsBriefScheduler();
       startScoutScheduler(60_000);
       startSpot1dScheduler(30 * 60 * 1000);
       startRwaScheduler(300_000);
@@ -723,6 +749,7 @@ if (require.main === module) {
     stopSpot1dScheduler();
     stopRwaScheduler();
     stopNyMacroScheduler();
+    stopMacroNewsBriefScheduler();
     stopMacroNewsCalendarScheduler();
     stopDailyReportScheduler();
 

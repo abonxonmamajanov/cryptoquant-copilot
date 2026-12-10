@@ -22,9 +22,9 @@ const envSchema = z.object({
   SPOT_1D_ENABLED: z.string().optional().default("true"),
   NY_MACRO_ENABLED: z.string().optional().default("true"),
   OWNER_ONLY_MODE: z.string().optional().default("true"),
-  SCOUT_MIN_QUOTE_VOLUME_24H: z.coerce.number().default(1_500_000),
+  SCOUT_MIN_QUOTE_VOLUME_24H: z.coerce.number().default(500_000),
   SCOUT_MAX_UNIVERSE: z.coerce.number().default(280),
-  SCOUT_WILDCARD_SLOTS: z.coerce.number().default(20),
+  SCOUT_WILDCARD_SLOTS: z.coerce.number().default(35),
   LIVE_STRATEGY_PROFILE: z.enum(["PRECISION_80", "LEGACY_ALL"]).default("PRECISION_80")
 });
 

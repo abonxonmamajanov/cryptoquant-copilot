@@ -45,6 +45,7 @@ import {
   formatUpcomingNewsTelegramText,
   refreshMacroNewsCalendar
 } from "./newsShield.service";
+import { generateOnDemandMacroBriefPreview } from "./macroNewsBrief.service";
 import {
   formatAllTimeTrackerTelegramText,
   get24hSignalReport,
@@ -91,6 +92,9 @@ function buildMainMenu(): InlineKeyboard {
     .row()
     .text("💎 1D Spot (/spot)", "menu_spot")
     .text("📈 Aksiyalar (/stocks)", "menu_stocks")
+    .row()
+    .text("🗞️ Makro News (/news)", "menu_news")
+    .text("🌐 Makro Bozor (/macro)", "menu_macro")
     .row()
     .text("⚖️ Yo'nalish (/direction)", "menu_direction")
     .text("🔀 Rejim (/mode)", "menu_mode")
@@ -388,7 +392,13 @@ export function startTelegramBot(): void {
             fetchMexcTicker24h(symbol),
             fetchMexcKlines(symbol, "1d", 250)
           ]);
-          candidate = analyzeSpot1dKlines(symbol, klines1d, ticker.quoteVolume);
+          candidate = analyzeSpot1dKlines(
+            symbol,
+            klines1d,
+            ticker.quoteVolume,
+            "✅ Sog'lom",
+            ticker.lastPrice
+          );
         }
         if (!candidate) {
           // Graceful fallback to standard 15m/on-demand demo buy so user can always open their demo position
@@ -416,13 +426,13 @@ export function startTelegramBot(): void {
             ``,
             `🪙 *Juftlik:* \`${t.symbol}\` (SPOT 1D Investor)`,
             `💵 *Tikilgan hajm:* $${t.positionSizeUsd} | *Joriy balans:* $${summary.currentBalanceUsd.toFixed(2)}`,
-            `🎯 *Kirish (Entry):* \`${t.entryPrice}\``,
-            `✅ *TP1 (1:1):* \`${t.tp1Price}\``,
-            `✅ *TP2 (1:2 Asosiy):* \`${t.tp2Price}\``,
-            `🚀 *TP3 (1:3 Runner):* \`${t.tp3Price}\``,
+            `🎯 *Jonli Kirish (Entry):* \`${t.entryPrice}\``,
+            `✅ *TP1 (70% → BE+):* \`${t.tp1Price}\``,
+            `✅ *TP2 (30% Asosiy):* \`${t.tp2Price}\``,
+            `🚀 *TP3 (Runner):* \`${t.tp3Price}\``,
             `🛑 *Stop-Loss (SL):* \`${t.stopLossPrice}\``,
             ``,
-            `_1D Spot demo pozitsiya har 60 soniyada avtomatik kuzatiladi (45 kun muddat)._`
+            `_1D Spot Pro demo pozitsiya har 60 soniyada avtomatik kuzatiladi (21 kun muddat)._`
           ].join("\n"),
           { parse_mode: "Markdown", reply_markup: kb }
         );
@@ -673,12 +683,78 @@ export function startTelegramBot(): void {
       );
     });
 
-    bot.command("news", async (ctx) => {
+    const sendNewsOverview = async (ctx: {
+      reply: (text: string, other?: Record<string, unknown>) => Promise<unknown>;
+    }) => {
       await refreshMacroNewsCalendar().catch(() => {});
+      const kb = new InlineKeyboard()
+        .text("🔮 Keyingi Yangilik Ssenariysi", "macro_brief_next")
+        .row()
+        .text("⚡ Oxirgi Fakt & BTC·Oltin·DXY Reaksiya", "macro_brief_latest")
+        .row()
+        .text("🌐 Global Makro (/macro)", "menu_macro")
+        .webApp("🖥️ Dashboard", getPublicAppUrl());
       await ctx.reply(formatUpcomingNewsTelegramText(), {
         parse_mode: "Markdown",
-        reply_markup: buildMainMenu()
+        reply_markup: kb
       });
+    };
+
+    bot.command("news", async (ctx) => {
+      await sendNewsOverview(ctx);
+    });
+
+    bot.callbackQuery("menu_news", async (ctx) => {
+      await ctx.answerCallbackQuery("Makro kalendar yuklanmoqda...");
+      await sendNewsOverview(ctx);
+    });
+
+    bot.callbackQuery("menu_macro", async (ctx) => {
+      await ctx.answerCallbackQuery("Global makro yuklanmoqda...");
+      try {
+        const snap = await fetchNyMacroSnapshot("On-Demand Makro Tahlil");
+        await ctx.reply(formatNyMacroTelegramCard("Global Makro Tahlil 🌐", snap), {
+          parse_mode: "Markdown",
+          reply_markup: buildMainMenu()
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Makro tahlil xatosi";
+        await ctx.reply(`❌ Makro tahlil olinmadi: ${msg}`);
+      }
+    });
+
+    bot.callbackQuery("macro_brief_next", async (ctx) => {
+      await ctx.answerCallbackQuery("Ssenariy tayyorlanmoqda...");
+      try {
+        await ctx.reply("⏳ *Keyingi katta AQSh yangiligi ssenariysi* (BTC, Oltin, DXY) tayyorlanmoqda...", {
+          parse_mode: "Markdown"
+        });
+        const preview = await generateOnDemandMacroBriefPreview("NEXT");
+        await ctx.reply(preview.text, {
+          parse_mode: "Markdown",
+          reply_markup: buildMainMenu()
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Brifing xatosi";
+        await ctx.reply(`❌ Makro ssenariy tayyorlanmadi: ${msg}`);
+      }
+    });
+
+    bot.callbackQuery("macro_brief_latest", async (ctx) => {
+      await ctx.answerCallbackQuery("Oxirgi reaksiya tahlil qilinmoqda...");
+      try {
+        await ctx.reply("⚡ *Oxirgi AQSh makro yangiligi natijasi va BTC/Oltin/DXY reaksiyasi* yuklanmoqda...", {
+          parse_mode: "Markdown"
+        });
+        const preview = await generateOnDemandMacroBriefPreview("LATEST");
+        await ctx.reply(preview.text, {
+          parse_mode: "Markdown",
+          reply_markup: buildMainMenu()
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Reaksiya xatosi";
+        await ctx.reply(`❌ Reaksiya tahlili yuklanmadi: ${msg}`);
+      }
     });
 
     const sendSpot1dOverview = async (ctx: {
@@ -690,20 +766,26 @@ export function startTelegramBot(): void {
         if (!snap) {
           snap = await triggerSpot1dScanNow(false);
         }
+        const btcGateLine = snap.btcDailyGate
+          ? `🛡️ *BTC 1D Makro:* ${snap.btcDailyGate.reasonUz}`
+          : snap.btcCrashBlocked
+            ? `🛡️ *BTC 1D Makro:* Ayiq himoyasi faol (LONG bloklangan)`
+            : `🛡️ *BTC 1D Makro:* ✅ Sog'lom`;
         const lines = [
-          `💎 *CRYPTOQUANT — 1D SPOT INVESTOR SIGNALLARI*`,
-          `📊 *Tekshirilgan:* ${snap.scannedCount} ta ($4.5M+ likvid) | *Topilgan:* ${snap.signalsFound} ta`,
+          `💎 *CRYPTOQUANT — 1D SPOT PRO (ALL-WEATHER • 80% 2Y WR)*`,
+          `📊 *Tekshirilgan:* ${snap.scannedCount} ta ($3M+ likvid) | *Topilgan:* ${snap.signalsFound} ta`,
+          btcGateLine,
           ``
         ];
         const kb = new InlineKeyboard();
         if (snap.candidates.length === 0) {
           lines.push(
-            `_Hozircha 1D (EMA50 > EMA200, RSI 40–65, 1.5x hajm) shartiga to'liq mos koin topilmadi._`
+            `_Hozircha 1D Pro (Narx > EMA200, RSI(2) ≤ 8, RSI(14) 35–58, ATR ≤ 6%, SL 5–7%) shartiga mos sara koin topilmadi._`
           );
         } else {
           for (const c of snap.candidates.slice(0, 6)) {
             lines.push(
-              `• *${c.symbol}* — Entry: \`${c.entryPrice}\` | TP1: \`${c.tp1Price}\` | TP2: \`${c.tp2Price}\` | SL: \`${c.stopLossPrice}\` (RSI ${c.rsi14}, Hajm ${c.volumeRatio15d}x)`
+              `• *${c.symbol}* — Entry: \`${c.entryPrice}\` | TP1: \`${c.tp1Price}\` | TP2: \`${c.tp2Price}\` | SL: \`${c.stopLossPrice}\` (-${c.stopLossPct}%) | RSI(2) ${c.rsi2}`
             );
             kb.text(`🛒 Demo $100: ${c.symbol}`, `demo_buy_spot1d:${c.symbol}:100`)
               .text(`💵 $50`, `demo_buy_spot1d:${c.symbol}:50`)

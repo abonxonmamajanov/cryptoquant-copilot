@@ -99,20 +99,20 @@ function buildSpot1dGoldenKlines(): MexcKline[] {
   const baseTime = Date.now() - 252 * dayMs;
   let price = 50;
 
-  for (let i = 0; i < 248; i++) {
-    // Long-term uptrend (keeps EMA50 > EMA200) + mild 28-day consolidation/pullback (cools RSI to ~50-58)
-    if (i < 220) {
-      price += 0.35;
+  for (let i = 0; i < 246; i++) {
+    // Secular uptrend (Close > EMA200, ATR ~1.9%) with realistic oscillation
+    if (i < 210) {
+      price += i % 3 === 0 ? -0.3 : 0.65;
     } else {
-      price += i % 2 === 0 ? 0.35 : -0.45;
+      price += i % 2 === 0 ? 1.5 : -1.1;
     }
-    const open = price - 0.15;
+    const open = price - 0.1;
     const close = price;
     klines.push({
       openTime: baseTime + i * dayMs,
       open,
-      high: Math.max(open, close) + 1.2,
-      low: Math.min(open, close) - 1.2,
+      high: Math.max(open, close) + 1.0,
+      low: Math.min(open, close) - 1.0,
       close,
       volume: 100_000,
       closeTime: baseTime + (i + 1) * dayMs - 1,
@@ -120,26 +120,30 @@ function buildSpot1dGoldenKlines(): MexcKline[] {
     });
   }
 
-  // Closed daily signal bar with 2.1x volume spike
-  const prev = klines[klines.length - 1].close;
-  klines.push({
-    openTime: baseTime + 248 * dayMs,
-    open: prev,
-    high: prev + 2.4,
-    low: prev - 0.6,
-    close: prev + 1.5,
-    volume: 210_000,
-    closeTime: baseTime + 249 * dayMs - 1,
-    quoteAssetVolume: 21_000_000
-  });
+  // Crisp 3-day institutional RSI(2) <= 8 dip (RSI(2)=3.28, RSI(14)=40.45, Close >> EMA200)
+  for (let d = 0; d < 3; d++) {
+    const prev = klines[klines.length - 1].close;
+    const next = prev - 2.0;
+    klines.push({
+      openTime: baseTime + (246 + d) * dayMs,
+      open: prev,
+      high: prev + 0.3,
+      low: next - 0.3,
+      close: next,
+      volume: 140_000,
+      closeTime: baseTime + (247 + d) * dayMs - 1,
+      quoteAssetVolume: 14_000_000
+    });
+  }
 
   // Unfinished today bar
+  const lastClosed = klines[klines.length - 1].close;
   klines.push({
     openTime: baseTime + 249 * dayMs,
-    open: prev + 1.5,
-    high: prev + 1.8,
-    low: prev + 1.2,
-    close: prev + 1.6,
+    open: lastClosed,
+    high: lastClosed + 0.6,
+    low: lastClosed - 0.4,
+    close: lastClosed + 0.3,
     volume: 40_000,
     closeTime: baseTime + 250 * dayMs - 1,
     quoteAssetVolume: 4_000_000
@@ -288,15 +292,22 @@ async function main() {
   }
   console.log(`[PASS] 3. Automatic USD Macro News Shield (±30m CPI gate) verified`);
 
-  // 4. 1D Spot Investor Analyzer
+  // 4. 1D Spot Investor Pro Analyzer (Stage 9.0 All-Weather RSI(2) Pullback)
   const spotKlines = buildSpot1dGoldenKlines();
-  const spotCandidate = analyzeSpot1dKlines("LINKUSDT", spotKlines, 42_000_000);
-  if (!spotCandidate || spotCandidate.entryPrice <= spotCandidate.ema200 || spotCandidate.volumeRatio15d < 1.5) {
-    throw new Error(`1D Spot Investor analyzer failed: ${JSON.stringify(spotCandidate)}`);
+  const spotLivePrice = spotKlines[spotKlines.length - 1].close;
+  const spotCandidate = analyzeSpot1dKlines("LINKUSDT", spotKlines, 42_000_000, "✅ Sog'lom", spotLivePrice);
+  if (
+    !spotCandidate ||
+    spotCandidate.entryPrice <= spotCandidate.ema200 ||
+    spotCandidate.rsi2 > 8 ||
+    spotCandidate.stopLossPct < 5 ||
+    spotCandidate.stopLossPct > 7.1
+  ) {
+    throw new Error(`1D Spot Investor Pro analyzer failed: ${JSON.stringify(spotCandidate)}`);
   }
   registerSpot1dSignal(spotCandidate, 501);
   console.log(
-    `[PASS] 4. 1D Spot Investor Scanner verified (${spotCandidate.symbol} Entry=${spotCandidate.entryPrice} > EMA200=${spotCandidate.ema200}, RSI=${spotCandidate.rsi14}, Vol=${spotCandidate.volumeRatio15d}x)`
+    `[PASS] 4. 1D Spot Investor Pro Scanner verified (${spotCandidate.symbol} Entry=${spotCandidate.entryPrice} > EMA200=${spotCandidate.ema200}, RSI2=${spotCandidate.rsi2}, SL=-${spotCandidate.stopLossPct}%)`
   );
 
   // 5. 1m High/Low Wick Detection in Signal Tracker + Weekly Star/Strategy Breakdown

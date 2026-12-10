@@ -115,11 +115,11 @@ export interface FastMonitorResult {
 // - Up to 30 pre-filtered technical setups evaluated by Technician (0 extra API calls via Scout cache)
 // - Heavy 5-Agent stack (MacroFlow + OI + Fundamental + OrderFlow/Anti-Spoofing) ONLY runs on non-SKIP setups
 // - Max 2 top-ranked signals dispatched per 15m candle close to prevent correlated flooding
-const MAX_PREFILTER_TO_TECHNICIAN = 30;
+const MAX_PREFILTER_TO_TECHNICIAN = 35;
 const MAX_DISPLAY_FALLBACK = 6;
 const MAX_DISPATCH_PER_CANDLE = 2;
-const MAX_AT_RISK_ACTIVE_SIGNALS = 4;
-const MAX_TOTAL_ACTIVE_SIGNALS = 6;
+const MAX_AT_RISK_ACTIVE_SIGNALS = 5;
+const MAX_TOTAL_ACTIVE_SIGNALS = 8;
 
 let latestPipelineSnapshot: PipelineRunSnapshot | null = null;
 

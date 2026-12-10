@@ -29,6 +29,8 @@ export interface NyMacroSnapshot {
   dxyChgPct: number | null;
   us10y: number | null;
   us10yChgPct: number | null;
+  goldPrice: number | null;
+  goldChgPct: number | null;
   btcPrice: number | null;
   btcChg24hPct: number | null;
   analysisText?: string;
@@ -120,12 +122,19 @@ async function fetchYahooQuote(
 export async function fetchNyMacroSnapshot(
   eventName = "Global Makro Tahlil"
 ): Promise<NyMacroSnapshot> {
-  const [spxQ, dxyQ, us10yQ, btcQ] = await Promise.all([
+  const [spxQ, dxyQ, us10yQ, goldYahoo, paxgQ, btcQ] = await Promise.all([
     fetchYahooQuote("^GSPC"),
     fetchYahooQuote("DX-Y.NYB"),
     fetchYahooQuote("^TNX"),
+    fetchYahooQuote("GC=F"),
+    fetchMexcTicker24h("PAXGUSDT").catch(() => null),
     fetchMexcTicker24h("BTCUSDT").catch(() => null)
   ]);
+
+  const goldPrice =
+    goldYahoo.price ?? (paxgQ ? Number(paxgQ.lastPrice.toFixed(2)) : null);
+  const goldChgPct =
+    goldYahoo.chgPct ?? (paxgQ ? Number(paxgQ.priceChangePercent.toFixed(2)) : null);
 
   const ai = await generateNyMacroAiReport({
     eventName,
@@ -135,6 +144,8 @@ export async function fetchNyMacroSnapshot(
     dxyChgPct: dxyQ.chgPct,
     us10y: us10yQ.price,
     us10yChgPct: us10yQ.chgPct,
+    goldPrice,
+    goldChgPct,
     btcPrice: btcQ ? Number(btcQ.lastPrice.toFixed(2)) : null,
     btcChg24hPct: btcQ ? Number(btcQ.priceChangePercent.toFixed(2)) : null
   });
@@ -147,6 +158,8 @@ export async function fetchNyMacroSnapshot(
     dxyChgPct: dxyQ.chgPct,
     us10y: us10yQ.price,
     us10yChgPct: us10yQ.chgPct,
+    goldPrice,
+    goldChgPct,
     btcPrice: btcQ ? Number(btcQ.lastPrice.toFixed(2)) : null,
     btcChg24hPct: btcQ ? Number(btcQ.priceChangePercent.toFixed(2)) : null,
     analysisText: ai.text,
@@ -164,6 +177,7 @@ export function formatNyMacroTelegramCard(eventName: string, snap: NyMacroSnapsh
     ``,
     `🇺🇸 *S&P 500 (SPX):* \`${snap.spx ?? "—"}\` (${fmt(snap.spxChgPct)})`,
     `💵 *Dollar Indeksi (DXY):* \`${snap.dxy ?? "—"}\` (${fmt(snap.dxyChgPct)})`,
+    `🥇 *Oltin (Gold):* \`$${snap.goldPrice ?? "—"}\` (${fmt(snap.goldChgPct)})`,
     `🏦 *US10Y Obligatsiya:* \`${snap.us10y ?? "—"}%\` (${fmt(snap.us10yChgPct)})`,
     `₿ *Bitcoin (BTC):* \`$${snap.btcPrice ?? "—"}\` (${fmt(snap.btcChg24hPct)})`,
     ``,

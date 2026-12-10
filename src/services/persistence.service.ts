@@ -183,6 +183,7 @@ export function upsertTrackedSignalNonBlocking(sig: {
   if (!prisma?.trackedSignal) return;
 
   const strategy =
+    sig.strategyType === "MEAN_REV_TREND" ||
     sig.strategyType === "RALLY_REJECTION" ||
     sig.strategyType === "CLEAN_BREAKOUT" ||
     sig.strategyType === "SPOT_1D"
