@@ -4,6 +4,7 @@ import { fetchMexcTicker24h } from "./mexcClient.service";
 import {
   formatUztDateTime,
   getAllCriticalMacroEvents,
+  getMacroCalendarDiagnostics,
   getTodayCriticalMacroEvents,
   groupMacroEventsIntoClusters,
   MacroEventCategory,
@@ -368,6 +369,7 @@ function formatClusterEventLines(cluster: MacroEventCluster): string {
   return cluster.events
     .map((e) => {
       const parts: string[] = [];
+      if (e.actual) parts.push(`Fakt: ${e.actual}`);
       if (e.forecast) parts.push(`Kutilma: ${e.forecast}`);
       if (e.previous) parts.push(`Oldingi: ${e.previous}`);
       return parts.length > 0 ? `• ${e.title} (${parts.join(" | ")})` : `• ${e.title}`;
@@ -508,8 +510,14 @@ export async function buildPreEventScenarioMessage(
     deterministicScenarioUz: detScenario
   });
 
+  const minsLeft = Math.round((cluster.timestampMs - Date.now()) / 60_000);
+  const headerTitle =
+    minsLeft > 0 && minsLeft <= 90
+      ? `⏳ *YANGILIKKA ~${Math.max(1, minsLeft)} DAQIQA QOLDI — MAKRO SSENARIY*`
+      : `🔮 *YAQINLASHAYOTGAN MAKRO YANGILIK — SSENARIY*`;
+
   const text = [
-    `⏳ *YANGILIKKA ~1 SOAT QOLDI — MAKRO SSENARIY*`,
+    headerTitle,
     `🏛️ *${cluster.headlineUz}* | 🕒 \`${cluster.uztTimeLabel}\``,
     ``,
     `📋 *Kutilmalar (Forecast vs Oldingi):*`,
@@ -577,9 +585,13 @@ export async function buildPostEventReactionMessage(
   const arrow = (d: number | null) =>
     d === null ? "⚪" : d >= 0.15 ? "🟢" : d <= -0.15 ? "🔴" : "🟡";
 
+  const hasStructuredStats = cluster.events.some((e) => Boolean(e.actual || e.forecast || e.previous));
   const text = [
     `⚡ *YANGILIK E'LON QILINDI — REAL NATIJA VA BOZOR REAKSIYASI*`,
     `🏛️ *${cluster.headlineUz}* | 🕒 \`${cluster.uztTimeLabel}\``,
+    ...(hasStructuredStats
+      ? [``, `📋 *Rasmiy raqamlar (Fakt vs Kutilma):*`, eventsDetails]
+      : []),
     ``,
     `📊 *Bozor javobi (${deltaScopeLabel}):*`,
     `• ${arrow(btcDelta)} ₿ *Bitcoin (BTC):* \`$${postSnap.btcPrice ?? "—"}\` (*${formatSignedPct(btcDelta)}*)`,
@@ -651,13 +663,13 @@ export async function runMacroNewsBriefTick(
       briefState.lastMorningDateKey = uzt.dateKey;
       const snap = options.customSnapshot ?? (await fetchMacroAssetSnapshot());
       const { text } = await buildMorningMacroPlanMessage(todayClusters, snap, now);
-      if (!options.dryRun) {
-        await dispatchMacroBriefText(text);
-      }
       briefState.lastBriefAt = new Date(now).toISOString();
       briefState.lastBriefType = "MORNING";
       briefState.lastBriefTitle = `Kunlik Makro Reja (${todayClusters.length} hodisa)`;
-      pruneAndSaveState();
+      if (!options.dryRun) {
+        await dispatchMacroBriefText(text);
+        pruneAndSaveState();
+      }
       pushActivityLog("NEWS", "INFO", `☀️ Ertalabki makro reja yuborildi (${todayClusters.length} ta muhim AQSh voqeasi)`);
       res.morningSent = true;
     }
@@ -676,13 +688,13 @@ export async function runMacroNewsBriefTick(
       const snap = options.customSnapshot ?? (await fetchMacroAssetSnapshot());
       briefState.baselines[cl.clusterId] = snap;
       const { text } = await buildPreEventScenarioMessage(cl, snap);
-      if (!options.dryRun) {
-        await dispatchMacroBriefText(text);
-      }
       briefState.lastBriefAt = new Date(now).toISOString();
       briefState.lastBriefType = "PRE_EVENT";
       briefState.lastBriefTitle = cl.headlineUz;
-      pruneAndSaveState();
+      if (!options.dryRun) {
+        await dispatchMacroBriefText(text);
+        pruneAndSaveState();
+      }
       pushActivityLog("NEWS", "ALERT", `⏳ 1 soat oldingi makro ssenariy yuborildi: ${cl.headlineUz}`);
       res.preSentClusters.push(cl.clusterId);
     }
@@ -692,7 +704,7 @@ export async function runMacroNewsBriefTick(
       briefState.anchorRefreshedIds[cl.clusterId] = now;
       const snap = options.customSnapshot ?? (await fetchMacroAssetSnapshot());
       briefState.baselines[cl.clusterId] = snap;
-      pruneAndSaveState();
+      if (!options.dryRun) pruneAndSaveState();
       res.anchorsRefreshed.push(cl.clusterId);
     }
 
@@ -700,27 +712,35 @@ export async function runMacroNewsBriefTick(
     const minAfter = -minUntil;
     if (minAfter >= 14 && minAfter <= 45 && !briefState.postSentIds[cl.clusterId]) {
       briefState.postSentIds[cl.clusterId] = now;
+      let targetCluster = cl;
+      if (!options.dryRun && !cl.events.some((e) => Boolean(e.actual))) {
+        await refreshMacroNewsCalendar(true).catch(() => {});
+        const refreshed = groupMacroEventsIntoClusters(getAllCriticalMacroEvents()).find(
+          (c) => c.clusterId === cl.clusterId
+        );
+        if (refreshed) targetCluster = refreshed;
+      }
       const [postSnap, headlines] = await Promise.all([
         options.customSnapshot ? Promise.resolve(options.customSnapshot) : fetchMacroAssetSnapshot(),
         options.customHeadlines
           ? Promise.resolve(options.customHeadlines)
-          : fetchPostEventMacroHeadlines(cl.category)
+          : fetchPostEventMacroHeadlines(targetCluster.category)
       ]);
-      const preSnap = briefState.baselines[cl.clusterId] ?? null;
-      const { text } = await buildPostEventReactionMessage(cl, preSnap, postSnap, headlines);
-      if (!options.dryRun) {
-        await dispatchMacroBriefText(text);
-      }
+      const preSnap = briefState.baselines[targetCluster.clusterId] ?? null;
+      const { text } = await buildPostEventReactionMessage(targetCluster, preSnap, postSnap, headlines);
       briefState.lastBriefAt = new Date(now).toISOString();
       briefState.lastBriefType = "POST_EVENT";
-      briefState.lastBriefTitle = cl.headlineUz;
-      pruneAndSaveState();
+      briefState.lastBriefTitle = targetCluster.headlineUz;
+      if (!options.dryRun) {
+        await dispatchMacroBriefText(text);
+        pruneAndSaveState();
+      }
       pushActivityLog(
         "NEWS",
         "SUCCESS",
-        `⚡ Yangilikdan keyingi reaksiya hisoboti yuborildi: ${cl.headlineUz} (${headlines.length} ta manba)`
+        `⚡ Yangilikdan keyingi reaksiya hisoboti yuborildi: ${targetCluster.headlineUz} (${headlines.length} ta manba)`
       );
-      res.postSentClusters.push(cl.clusterId);
+      res.postSentClusters.push(targetCluster.clusterId);
     }
   }
 
@@ -747,9 +767,18 @@ export async function generateOnDemandMacroBriefPreview(
     }
   }
 
-  // Fallback or LATEST: show the most recent passed cluster this week with live actual headlines & market reaction!
+  // Fallback or LATEST: show the most recent passed cluster with live actuals + headlines + market reaction!
   const passed = clusters.filter((cl) => cl.timestampMs <= now);
-  const latestPassed = passed.length > 0 ? passed[passed.length - 1] : null;
+  let latestPassed = passed.length > 0 ? passed[passed.length - 1] : null;
+  if (latestPassed && !latestPassed.events.some((e) => Boolean(e.actual))) {
+    await refreshMacroNewsCalendar(true).catch(() => {});
+    const refreshedPassed = groupMacroEventsIntoClusters(getAllCriticalMacroEvents()).filter(
+      (cl) => cl.timestampMs <= now
+    );
+    if (refreshedPassed.length > 0) {
+      latestPassed = refreshedPassed[refreshedPassed.length - 1];
+    }
+  }
   if (latestPassed) {
     const [postSnap, headlines] = await Promise.all([
       fetchMacroAssetSnapshot(),
@@ -817,6 +846,7 @@ export function getMacroNewsBriefStatus() {
   return {
     active: briefTimer !== null,
     scheduleUz: "08:30 UZT reja | T-60m ssenariy | T+15m fakt + BTC/Oltin/DXY reaksiya",
+    calendar: getMacroCalendarDiagnostics(),
     lastMorningDateKey: briefState.lastMorningDateKey || null,
     lastBriefAt: briefState.lastBriefAt,
     lastBriefType: briefState.lastBriefType,

@@ -3,12 +3,13 @@ import { resilientHttpsAgent } from "./marketHealth.service";
 
 // =============================================================================
 // STAGE 8.0 / 9.0 — AUTOMATIC HIGH-IMPACT USD MACRO NEWS SHIELD & CALENDAR
-// Fetches weekly economic calendar (ForexFactory public JSON, cached 6h) and:
-// 1. Automatically activates the trading shield ±30 minutes around major USD events
-//    (FOMC / Fed Rate / Powell, CPI, Core PCE, NFP, PPI, GDP, Unemployment).
-// 2. Exposes structured event clusters (grouping simultaneous releases like
-//    Core CPI + CPI m/m + CPI y/y or Federal Funds Rate + FOMC Statement) for
-//    Stage 9.0 Proactive 3-Stage Macro News Briefings (08:30 UZT, T-60m, T+15m).
+// Dual-source economic calendar:
+//   1. Primary: TradingView Economic Calendar API (past 4d + next 14d, cloud-IP
+//      friendly, returns EXACT structured `actual`, `forecast`, `previous`!)
+//   2. Backup / Merge: ForexFactory weekly JSON (adds FOMC Press Conference etc.)
+// Exposes:
+//   - Automatic trading shield ±30 minutes around major USD macro events
+//   - Clean clustered events for Stage 9.0 Proactive 3-Stage Macro Briefings
 // =============================================================================
 
 export type MacroEventCategory =
@@ -27,6 +28,7 @@ export interface MacroNewsEvent {
   impact: string;
   dateIso: string;
   timestampMs: number;
+  actual?: string;
   forecast?: string;
   previous?: string;
 }
@@ -53,13 +55,14 @@ export interface NewsShieldStatus {
   upcomingCount?: number;
 }
 
-const CALENDAR_FEED_URLS = [
+const FOREX_FACTORY_URLS = [
   "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 ];
+const TRADINGVIEW_CALENDAR_BASE = "https://economic-calendar.tradingview.com/events";
 const SHIELD_WINDOW_BEFORE_MS = 30 * 60 * 1000; // 30 minutes before release
 const SHIELD_WINDOW_AFTER_MS = 30 * 60 * 1000;  // 30 minutes after release
-const CALENDAR_TTL_MS = 6 * 60 * 60 * 1000;     // 6 hours
-const ERROR_RETRY_MS = 20 * 60 * 1000;          // 20 minutes on fetch error
+const CALENDAR_TTL_MS = 30 * 60 * 1000;         // 30 minutes (fresh actuals + upcoming 14d)
+const ERROR_RETRY_MS = 5 * 60 * 1000;           // 5 minutes on fetch error
 const UZT_OFFSET_MS = 5 * 60 * 60 * 1000;
 
 // Stage 9.0 Focused Major Market-Moving US Macro Releases
@@ -69,9 +72,13 @@ const CRITICAL_USD_KEYWORDS = [
   "fed chair",
   "powell",
   "cpi",
+  "core inflation rate",
+  "inflation rate mom",
+  "inflation rate yoy",
   "core pce",
   "pce price",
   "non-farm",
+  "non farm payroll",
   "nonfarm",
   "nfp",
   "ppi",
@@ -86,6 +93,8 @@ let manualOverride: NewsShieldStatus | null = null;
 let calendarEvents: MacroNewsEvent[] = [];
 let lastCalendarFetchMs = 0;
 let lastCalendarOk = false;
+let lastCalendarSource: "TRADINGVIEW" | "FOREXFACTORY" | "DUAL" | "NONE" = "NONE";
+let lastCalendarError: string | null = null;
 let calendarRefreshTimer: NodeJS.Timeout | null = null;
 
 export function classifyMacroCategory(title: string): MacroEventCategory {
@@ -93,14 +102,17 @@ export function classifyMacroCategory(title: string): MacroEventCategory {
   if (
     t.includes("fomc") ||
     t.includes("federal funds") ||
+    t.includes("interest rate") ||
     t.includes("powell") ||
     t.includes("fed chair")
   ) {
     return "FOMC";
   }
-  if (t.includes("cpi")) return "CPI";
+  if (t.includes("cpi") || t.includes("inflation rate")) return "CPI";
   if (t.includes("pce")) return "PCE";
-  if (t.includes("non-farm") || t.includes("nonfarm") || t.includes("nfp")) return "NFP";
+  if (t.includes("non-farm") || t.includes("non farm") || t.includes("nonfarm") || t.includes("nfp")) {
+    return "NFP";
+  }
   if (t.includes("ppi")) return "PPI";
   if (t.includes("gdp")) return "GDP";
   if (t.includes("unemployment") || t.includes("jobless")) return "UNEMPLOYMENT";
@@ -154,6 +166,201 @@ function isCriticalUsdHighImpactEvent(raw: {
   return CRITICAL_USD_KEYWORDS.some((kw) => titleLower.includes(kw));
 }
 
+interface TradingViewCalRaw {
+  title?: string;
+  indicator?: string;
+  date?: string;
+  importance?: number;
+  actual?: number | null;
+  forecast?: number | null;
+  previous?: number | null;
+  unit?: string | null;
+  scale?: string | null;
+}
+
+function formatTvValue(
+  val: number | null | undefined,
+  unit?: string | null,
+  scale?: string | null
+): string | undefined {
+  if (typeof val !== "number" || !Number.isFinite(val)) return undefined;
+  const numStr = Number.isInteger(val) ? String(val) : String(Number(val.toFixed(2)));
+  const u = (unit || "").trim();
+  const s = (scale || "").trim();
+  if (u === "%") return `${numStr}%`;
+  if (s) return `${numStr}${s}`;
+  if (u) return `${numStr}${u}`;
+  return numStr;
+}
+
+function mapTradingViewEventToCritical(raw: TradingViewCalRaw): MacroNewsEvent | null {
+  if (raw.importance !== 1) return null;
+  const title = String(raw.title || "").trim();
+  const indicator = String(raw.indicator || "").trim();
+  const combined = `${title} ${indicator}`.toLowerCase();
+  const ts = Date.parse(String(raw.date || ""));
+  if (!Number.isFinite(ts)) return null;
+
+  // Exclude regional Fed surveys or secondary balance sheet noise
+  if (
+    combined.includes("dallas fed") ||
+    combined.includes("philly fed") ||
+    combined.includes("philadelphia fed") ||
+    combined.includes("kansas fed") ||
+    combined.includes("richmond fed") ||
+    combined.includes("chicago fed") ||
+    combined.includes("ny fed") ||
+    combined.includes("cleveland fed") ||
+    combined.includes("balance sheet")
+  ) {
+    return null;
+  }
+
+  let displayTitle: string | null = null;
+  if (combined.includes("fomc") || combined.includes("fed funds") || title.toLowerCase() === "interest rate") {
+    displayTitle = "Federal Funds Rate (FOMC)";
+  } else if (combined.includes("powell") || combined.includes("fed chair")) {
+    displayTitle = title || "Fed Chair Powell Speech";
+  } else if (title.toLowerCase() === "core inflation rate mom" || combined.includes("core cpi mm")) {
+    displayTitle = "Core CPI m/m";
+  } else if (title.toLowerCase() === "core inflation rate yoy" || combined.includes("core cpi yy")) {
+    displayTitle = "Core CPI y/y";
+  } else if (title.toLowerCase() === "inflation rate mom" || combined.includes("cpi mm, sa")) {
+    displayTitle = "CPI m/m";
+  } else if (title.toLowerCase() === "inflation rate yoy" || combined.includes("cpi yy, nsa")) {
+    displayTitle = "CPI y/y";
+  } else if (combined.includes("core pce price index mom") || combined.includes("core pce price index mm")) {
+    displayTitle = "Core PCE Price Index m/m";
+  } else if (combined.includes("core pce price index yoy") || combined.includes("core pce price index yy")) {
+    displayTitle = "Core PCE Price Index y/y";
+  } else if (combined.includes("non farm payrolls") || combined.includes("non-farm payrolls")) {
+    displayTitle = "Non-Farm Payrolls (NFP)";
+  } else if (title.toLowerCase() === "unemployment rate") {
+    displayTitle = "Unemployment Rate";
+  } else if (title.toLowerCase() === "ppi mom" || combined.includes("ppi final demand mm")) {
+    displayTitle = "PPI m/m";
+  } else if (title.toLowerCase() === "core ppi mom") {
+    displayTitle = "Core PPI m/m";
+  } else if (title.toLowerCase() === "ppi yoy") {
+    displayTitle = "PPI y/y";
+  } else if (combined.includes("gdp growth rate")) {
+    displayTitle = title;
+  }
+
+  if (!displayTitle) return null;
+
+  return {
+    title: displayTitle,
+    country: "USD",
+    impact: "High",
+    dateIso: new Date(ts).toISOString(),
+    timestampMs: ts,
+    actual: formatTvValue(raw.actual, raw.unit, raw.scale),
+    forecast: formatTvValue(raw.forecast, raw.unit, raw.scale),
+    previous: formatTvValue(raw.previous, raw.unit, raw.scale)
+  };
+}
+
+async function fetchTradingViewCalendarEvents(now: number): Promise<MacroNewsEvent[]> {
+  const fromIso = new Date(now - 4 * 24 * 60 * 60 * 1000).toISOString();
+  const toIso = new Date(now + 14 * 24 * 60 * 60 * 1000).toISOString();
+  const url = `${TRADINGVIEW_CALENDAR_BASE}?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&countries=US`;
+
+  const res = await axios.get<{ status?: string; result?: TradingViewCalRaw[] }>(url, {
+    timeout: 9000,
+    httpsAgent: resilientHttpsAgent,
+    headers: {
+      Accept: "application/json",
+      Origin: "https://www.tradingview.com",
+      Referer: "https://www.tradingview.com/",
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    }
+  });
+
+  const rows = Array.isArray(res.data?.result) ? res.data.result : [];
+  const parsed: MacroNewsEvent[] = [];
+  for (const row of rows) {
+    const mapped = mapTradingViewEventToCritical(row);
+    if (mapped) parsed.push(mapped);
+  }
+  return parsed;
+}
+
+async function fetchForexFactoryCalendarEvents(): Promise<MacroNewsEvent[]> {
+  for (const url of FOREX_FACTORY_URLS) {
+    const res = await axios.get<
+      Array<{
+        title?: string;
+        country?: string;
+        date?: string;
+        impact?: string;
+        forecast?: string;
+        previous?: string;
+      }>
+    >(url, {
+      timeout: 7000,
+      httpsAgent: resilientHttpsAgent,
+      headers: {
+        Accept: "application/json",
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+      }
+    });
+
+    const list = Array.isArray(res.data) ? res.data : [];
+    const parsed: MacroNewsEvent[] = [];
+    for (const item of list) {
+      if (!isCriticalUsdHighImpactEvent(item)) continue;
+      const ts = Date.parse(String(item.date || ""));
+      if (!Number.isFinite(ts)) continue;
+      parsed.push({
+        title: String(item.title || "USD High-Impact News").trim(),
+        country: "USD",
+        impact: "High",
+        dateIso: new Date(ts).toISOString(),
+        timestampMs: ts,
+        forecast: item.forecast ? String(item.forecast).trim() : undefined,
+        previous: item.previous ? String(item.previous).trim() : undefined
+      });
+    }
+    return parsed;
+  }
+  return [];
+}
+
+function mergeCalendarEvents(
+  primaryTv: MacroNewsEvent[],
+  secondaryFf: MacroNewsEvent[]
+): MacroNewsEvent[] {
+  const merged: MacroNewsEvent[] = [...primaryTv];
+  for (const ff of secondaryFf) {
+    const ffCat = classifyMacroCategory(ff.title);
+    const ffLower = ff.title.toLowerCase();
+    // Skip duplicate metric already covered by TradingView at the same timestamp
+    const duplicate = merged.some((tv) => {
+      const sameTime = Math.abs(tv.timestampMs - ff.timestampMs) <= 5 * 60 * 1000;
+      if (!sameTime) return false;
+      const tvCat = classifyMacroCategory(tv.title);
+      if (tvCat !== ffCat) return false;
+      // Always allow FOMC Press Conference (different timestamp +30m) or Powell speech
+      if (ffLower.includes("press conference") || ffLower.includes("powell")) return false;
+      // Same metric (e.g., Core CPI m/m, CPI y/y, Federal Funds Rate)
+      return (
+        tv.title.toLowerCase() === ffLower ||
+        (ffLower.includes("federal funds rate") && tv.title.toLowerCase().includes("federal funds")) ||
+        (ffLower.includes("statement") && tv.title.toLowerCase().includes("federal funds")) ||
+        (ffLower.includes("projections") && tv.title.toLowerCase().includes("federal funds"))
+      );
+    });
+    if (!duplicate) {
+      merged.push(ff);
+    }
+  }
+  merged.sort((a, b) => a.timestampMs - b.timestampMs);
+  return merged;
+}
+
 export async function refreshMacroNewsCalendar(force = false): Promise<MacroNewsEvent[]> {
   const now = Date.now();
   const ttl = lastCalendarOk ? CALENDAR_TTL_MS : ERROR_RETRY_MS;
@@ -161,56 +368,56 @@ export async function refreshMacroNewsCalendar(force = false): Promise<MacroNews
     return calendarEvents;
   }
 
-  for (const url of CALENDAR_FEED_URLS) {
-    try {
-      const res = await axios.get<
-        Array<{
-          title?: string;
-          country?: string;
-          date?: string;
-          impact?: string;
-          forecast?: string;
-          previous?: string;
-        }>
-      >(url, {
-        timeout: 8000,
-        httpsAgent: resilientHttpsAgent,
-        headers: {
-          Accept: "application/json",
-          "User-Agent": "CryptoQuant-Copilot/0.9"
-        }
-      });
+  let tvEvents: MacroNewsEvent[] = [];
+  let ffEvents: MacroNewsEvent[] = [];
+  let tvOk = false;
+  let ffOk = false;
+  const errors: string[] = [];
 
-      const list = Array.isArray(res.data) ? res.data : [];
-      const parsed: MacroNewsEvent[] = [];
-      for (const item of list) {
-        if (!isCriticalUsdHighImpactEvent(item)) continue;
-        const ts = Date.parse(String(item.date || ""));
-        if (!Number.isFinite(ts)) continue;
-        parsed.push({
-          title: String(item.title || "USD High-Impact News").trim(),
-          country: "USD",
-          impact: "High",
-          dateIso: new Date(ts).toISOString(),
-          timestampMs: ts,
-          forecast: item.forecast ? String(item.forecast).trim() : undefined,
-          previous: item.previous ? String(item.previous).trim() : undefined
-        });
-      }
+  const [tvRes, ffRes] = await Promise.allSettled([
+    fetchTradingViewCalendarEvents(now),
+    fetchForexFactoryCalendarEvents()
+  ]);
 
-      parsed.sort((a, b) => a.timestampMs - b.timestampMs);
-      calendarEvents = parsed;
-      lastCalendarFetchMs = now;
-      lastCalendarOk = true;
-      return calendarEvents;
-    } catch {
-      // Try next feed or degrade cleanly
-    }
+  if (tvRes.status === "fulfilled") {
+    tvEvents = tvRes.value;
+    tvOk = true;
+  } else {
+    errors.push(`TV: ${tvRes.reason instanceof Error ? tvRes.reason.message : String(tvRes.reason)}`);
+  }
+
+  if (ffRes.status === "fulfilled") {
+    ffEvents = ffRes.value;
+    ffOk = true;
+  } else {
+    errors.push(`FF: ${ffRes.reason instanceof Error ? ffRes.reason.message : String(ffRes.reason)}`);
+  }
+
+  if (tvOk || ffOk) {
+    const merged = mergeCalendarEvents(tvEvents, ffEvents);
+    calendarEvents = merged;
+    lastCalendarFetchMs = now;
+    lastCalendarOk = true;
+    lastCalendarSource = tvOk && ffOk ? "DUAL" : tvOk ? "TRADINGVIEW" : "FOREXFACTORY";
+    lastCalendarError = errors.length > 0 ? errors.join(" | ") : null;
+    return calendarEvents;
   }
 
   lastCalendarFetchMs = now;
   lastCalendarOk = false;
+  lastCalendarSource = "NONE";
+  lastCalendarError = errors.join(" | ") || "Calendar fetch failed";
   return calendarEvents;
+}
+
+export function getMacroCalendarDiagnostics() {
+  return {
+    source: lastCalendarSource,
+    ok: lastCalendarOk,
+    eventCount: calendarEvents.length,
+    lastFetchedAt: lastCalendarFetchMs > 0 ? new Date(lastCalendarFetchMs).toISOString() : null,
+    lastError: lastCalendarError
+  };
 }
 
 export function startMacroNewsCalendarScheduler(): void {
