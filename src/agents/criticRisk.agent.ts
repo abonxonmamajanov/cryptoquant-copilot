@@ -22,6 +22,7 @@ export type SignalStrategyType =
   | "PULLBACK_RECLAIM"
   | "RALLY_REJECTION"
   | "CLEAN_BREAKOUT"
+  | "MA200_RETEST"
   | "SPOT_1D";
 
 export interface CriticRiskResult {
@@ -113,6 +114,49 @@ export function runCriticRiskAgent(
     }
   };
 
+  // Stage 9.2 ETH Leader Guard for ETH-Ecosystem & ETH-Correlated Beta Coins
+  const isEthBetaCoin =
+    macro.leaderGroup === "ETH_BETA" || scout.leaderGroup === "ETH_BETA";
+  const applyEthBetaLeaderGuard = (dir: "LONG" | "SHORT", isBreakout: boolean): void => {
+    if (!isEthBetaCoin || typeof macro.ethChange1hPct !== "number") return;
+    const ethThreshold = isBreakout ? 0.4 : 0.6;
+    if (dir === "LONG") {
+      if (macro.ethChange1hPct <= -ethThreshold) {
+        rejectReasons.push(
+          `ETH-Beta Guard: ETH 1s bosim ostida (${macro.ethChange1hPct}% <= -${ethThreshold}%) — ETH ekotizim LONG bloklandi`
+        );
+      }
+      if (macro.ethTrend1h === "BEARISH" && macro.ethTrend4h === "BEARISH") {
+        rejectReasons.push("ETH-Beta Guard: ETH 1H va 4H BEARISH — ETH ekotizim LONG bloklandi");
+      }
+      if (macro.ethBelow1hEma50 === true && macro.ethBelow4hEma50 === true) {
+        rejectReasons.push("ETH-Beta Guard: ETH 1H/4H EMA50 ostida — ETH ekotizim LONG bloklandi");
+      }
+    } else {
+      if (macro.ethChange1hPct >= ethThreshold) {
+        rejectReasons.push(
+          `ETH-Beta Guard: ETH 1s kuchli o'smoqda (+${macro.ethChange1hPct}% >= +${ethThreshold}%) — ETH ekotizim SHORT bloklandi`
+        );
+      }
+      if (macro.ethTrend1h === "BULLISH" && macro.ethTrend4h === "BULLISH") {
+        rejectReasons.push("ETH-Beta Guard: ETH 1H va 4H BULLISH — ETH ekotizim SHORT bloklandi");
+      }
+      if (macro.ethAbove1hEma50 === true && macro.ethAbove4hEma50 === true) {
+        rejectReasons.push("ETH-Beta Guard: ETH 1H/4H EMA50 ustida — ETH ekotizim SHORT bloklandi");
+      }
+    }
+  };
+
+  const getLeaderImpulseAligned = (dir: "LONG" | "SHORT"): boolean => {
+    if (scout.leaderImpulseAligned === true) return true;
+    if (macro.leaderImpulseActive === true) {
+      return dir === "LONG"
+        ? macro.leaderImpulseDir === "BULLISH"
+        : macro.leaderImpulseDir === "BEARISH";
+    }
+    return false;
+  };
+
   // =========================================================================
   // BRANCH 0: STAGE 9.0/9.1 VERIFIED PRECISION MEAN-REVERSION-IN-TREND
   // 180-Day Bull/Bear Walk-Forward Proven (0.25% friction, SL-first):
@@ -136,6 +180,7 @@ export function runCriticRiskAgent(
       : PRECISION_80_CONFIG.midcapMaxAtrPct;
 
     applyMexcDepthLiquidityWall();
+    applyEthBetaLeaderGuard(isShort ? "SHORT" : "LONG", false);
 
     if (tech.riskRewardRatio < 1.25) {
       rejectReasons.push(`Precision-80 R:R past (1:${tech.riskRewardRatio} < 1:1.25)`);
@@ -305,6 +350,7 @@ export function runCriticRiskAgent(
     const htfAdxBonus =
       (typeof macro.adx1h === "number" && macro.adx1h >= 21 ? 4 : 0) +
       (typeof macro.adx4h === "number" && macro.adx4h >= 21 ? 4 : 0);
+    const leaderBetaBoost = getLeaderImpulseAligned(isShort ? "SHORT" : "LONG") ? 6 : 0;
     const fundamentalBoost = fundamental ? fundamental.fundamentalScore * 0.1 : 8;
     const confidenceScore = Math.max(
       0,
@@ -315,7 +361,8 @@ export function runCriticRiskAgent(
             tech.techScore * 0.46 +
             dirMacroScore * 0.26 +
             fundamentalBoost +
-            htfAdxBonus -
+            htfAdxBonus +
+            leaderBetaBoost -
             Math.min(starPenalty * 2, 6)
         )
       )
@@ -339,12 +386,13 @@ export function runCriticRiskAgent(
       orderFlow && !orderFlow.degraded
         ? ` | OBI ${orderFlow.weightedObiRatio}x, Taker ${orderFlow.takerBuyPct}%`
         : "";
+    const leaderTag = macro.leaderBadgeUz ? ` | ${macro.leaderBadgeUz}` : "";
     const verdict: "APPROVE" | "REJECT" = rejectReasons.length === 0 ? "APPROVE" : "REJECT";
     const reasons =
       verdict === "APPROVE"
         ? [
             `Precision BB Mean-Rev (${tech.direction === "SHORT" ? "SHORT 1x" : "LONG"}) | TP1 70% @ 0.55R → BE+ | TP2 30% @ 1.5R | Hajm: ${suggestedSizeMultiplier.toFixed(1)}x`,
-            `Reyting: ${longTermStars.label} | RSI ${tech.rsi14} | ADX 15m/1H/4H: ${Math.round(tech.adx14)}/${Math.round(macro.adx1h ?? 20)}/${Math.round(macro.adx4h ?? 20)}`,
+            `Reyting: ${longTermStars.label} | RSI ${tech.rsi14} | ADX 15m/1H/4H: ${Math.round(tech.adx14)}/${Math.round(macro.adx1h ?? 20)}/${Math.round(macro.adx4h ?? 20)}${leaderTag}`,
             `1H/4H: ${macro.trend1h}/${macro.trend4h} (EMA50 ✅) | BTC: ${macro.btcChange1hPct >= 0 ? "+" : ""}${macro.btcChange1hPct}%${orderFlowTag}`
           ]
         : rejectReasons;
@@ -374,6 +422,8 @@ export function runCriticRiskAgent(
       typeof macro.openInterestChange1hPct === "number" ? macro.openInterestChange1hPct : null;
 
     applyMexcDepthLiquidityWall();
+    applyEthBetaLeaderGuard("SHORT", isBreakoutShort);
+    const shortLeaderAligned = getLeaderImpulseAligned("SHORT");
 
     const minShortRr = isBreakoutShort ? 1.3 : 2.0;
     if (tech.riskRewardRatio < minShortRr) {
@@ -391,7 +441,9 @@ export function runCriticRiskAgent(
     }
     const minShortVol = isBreakoutShort
       ? isTier1Liquid
-        ? PRECISION_BREAKOUT_CONFIG.minVolSpike15m
+        ? shortLeaderAligned
+          ? 1.5
+          : PRECISION_BREAKOUT_CONFIG.minVolSpike15m
         : PRECISION_BREAKOUT_CONFIG.midcapMinVolSpike15m
       : 1.0;
     if (scout.volumeSpikeRatio15m < minShortVol) {
@@ -581,6 +633,7 @@ export function runCriticRiskAgent(
 
     const shortMacroScore = computeShortMacroScore(macro);
     const fundamentalBoost = fundamental ? fundamental.fundamentalScore * 0.1 : 8;
+    const shortLeaderBoost = shortLeaderAligned ? 6 : 0;
     const confidenceScore = Math.max(
       0,
       Math.min(
@@ -591,7 +644,8 @@ export function runCriticRiskAgent(
             shortMacroScore * 0.26 +
             fundamentalBoost +
             orderFlowAdjust +
-            oiAdjust -
+            oiAdjust +
+            shortLeaderBoost -
             Math.min(starPenalty * 2, 8)
         )
       )
@@ -631,6 +685,7 @@ export function runCriticRiskAgent(
         ? ` | OBI ${orderFlow.weightedObiRatio}x, Taker ${orderFlow.takerBuyPct}%`
         : "";
     const adxTag = typeof tech.adx14 === "number" ? ` | ADX ${tech.adx14}` : "";
+    const shortLeaderTag = macro.leaderBadgeUz ? ` | ${macro.leaderBadgeUz}` : "";
 
     const verdict: "APPROVE" | "REJECT" = rejectReasons.length === 0 ? "APPROVE" : "REJECT";
     const reasons =
@@ -638,12 +693,12 @@ export function runCriticRiskAgent(
         ? isBreakoutShort
           ? [
               `Precision Clean Breakdown (SHORT 1x) | TP1 65% @ 0.65R → BE+ | TP2 35% @ 1.6R | Hajm: ${suggestedSizeMultiplier.toFixed(1)}x`,
-              `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag} | Vol ${scout.volumeSpikeRatio15m}x`,
+              `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag} | Vol ${scout.volumeSpikeRatio15m}x${shortLeaderTag}`,
               `1H/4H: ${macro.trend1h ?? macro.regime}/${macro.trend4h ?? macro.regime} (EMA50 ✅) | BTC: ${macro.btcChange1hPct >= 0 ? "+" : ""}${macro.btcChange1hPct}%${orderFlowTag}`
             ]
           : [
               `SHORT (1x) R:R 1:${tech.riskRewardRatio} (${tradeMode}) | Tavsiya hajm: ${suggestedSizeMultiplier.toFixed(1)}x`,
-              `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag}${tech.isRallyRejection ? " | Rally-Rejection ✅" : ""}`,
+              `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag}${tech.isRallyRejection ? " | Rally-Rejection ✅" : ""}${shortLeaderTag}`,
               `1H/4H: ${macro.trend1h ?? macro.regime}/${macro.trend4h ?? macro.regime} | BTC: ${macro.btcChange1hPct >= 0 ? "+" : ""}${macro.btcChange1hPct}%${orderFlowTag}`
             ]
         : rejectReasons;
@@ -672,6 +727,8 @@ export function runCriticRiskAgent(
     typeof macro.openInterestChange1hPct === "number" ? macro.openInterestChange1hPct : null;
 
   applyMexcDepthLiquidityWall();
+  applyEthBetaLeaderGuard("LONG", isBreakoutLong);
+  const longLeaderAligned = getLeaderImpulseAligned("LONG");
 
   if (tech.direction !== "LONG") {
     rejectReasons.push("Technician Agent aniq LONG yoki 1x SHORT tuzilmasini tasdiqlamadi");
@@ -778,7 +835,9 @@ export function runCriticRiskAgent(
   }
   const minLongVol = isBreakoutLong
     ? isTier1Liquid
-      ? PRECISION_BREAKOUT_CONFIG.minVolSpike15m
+      ? longLeaderAligned
+        ? 1.5
+        : PRECISION_BREAKOUT_CONFIG.minVolSpike15m
       : PRECISION_BREAKOUT_CONFIG.midcapMinVolSpike15m
     : 1.0;
   if (scout.volumeSpikeRatio15m < minLongVol) {
@@ -889,6 +948,7 @@ export function runCriticRiskAgent(
   }
 
   const fundamentalBoost = fundamental ? fundamental.fundamentalScore * 0.1 : 8;
+  const longLeaderBoost = longLeaderAligned ? 6 : 0;
   const confidenceScore = Math.max(
     0,
     Math.min(
@@ -899,7 +959,8 @@ export function runCriticRiskAgent(
           macro.macroScore * 0.26 +
           fundamentalBoost +
           orderFlowAdjust +
-          longOiAdjust -
+          longOiAdjust +
+          longLeaderBoost -
           Math.min(starPenalty * 2, 8)
       )
     )
@@ -942,6 +1003,7 @@ export function runCriticRiskAgent(
       ? ` | OBI ${orderFlow.weightedObiRatio}x, Taker ${orderFlow.takerBuyPct}%`
       : "";
   const adxTag = typeof tech.adx14 === "number" ? ` | ADX ${tech.adx14}` : "";
+  const longLeaderTag = macro.leaderBadgeUz ? ` | ${macro.leaderBadgeUz}` : "";
 
   const verdict: "APPROVE" | "REJECT" = rejectReasons.length === 0 ? "APPROVE" : "REJECT";
   const reasons =
@@ -949,12 +1011,12 @@ export function runCriticRiskAgent(
       ? isBreakoutLong
         ? [
             `Precision Clean Breakout (LONG) | TP1 65% @ 0.65R → BE+ | TP2 35% @ 1.6R | Hajm: ${suggestedSizeMultiplier.toFixed(1)}x`,
-            `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag} | Vol ${scout.volumeSpikeRatio15m}x`,
+            `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag} | Vol ${scout.volumeSpikeRatio15m}x${longLeaderTag}`,
             `1H/4H: ${macro.trend1h ?? macro.regime}/${macro.trend4h ?? macro.regime} (EMA50 ✅) | BTC: ${macro.btcChange1hPct >= 0 ? "+" : ""}${macro.btcChange1hPct}%${orderFlowTag}`
           ]
         : [
             `R:R 1:${tech.riskRewardRatio} talabga mos (${tradeMode}) | Tavsiya hajm: ${suggestedSizeMultiplier.toFixed(1)}x`,
-            `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag}${tech.isPullbackReclaim ? " | Pullback-Reclaim ✅" : ""}`,
+            `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag}${tech.isPullbackReclaim ? " | Pullback-Reclaim ✅" : ""}${longLeaderTag}`,
             `1H/4H: ${macro.trend1h ?? macro.regime}/${macro.trend4h ?? macro.regime} | BTC: ${macro.btcChange1hPct >= 0 ? "+" : ""}${macro.btcChange1hPct}%${orderFlowTag}`
           ]
       : rejectReasons;

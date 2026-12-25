@@ -13,6 +13,8 @@ import type { SignalStrategyType } from "../agents/criticRisk.agent";
 import { PRECISION_80_CONFIG, PRECISION_BREAKOUT_CONFIG } from "../agents/technician.agent";
 import { SPOT_1D_CONFIG } from "../config/spot1d.config";
 import type { Spot1dCandidate } from "./spot1d.service";
+import { MA200_RETEST_CONFIG } from "../config/ma200Retest.config";
+import type { Ma200RetestCandidate } from "./ma200Retest.service";
 
 export type TrackedSignalOutcome =
   | "ACTIVE"
@@ -173,6 +175,7 @@ const TRACKER_FILE = path.join(DATA_DIR, "tracked_signals.json");
 const MAX_HOLD_INTRADAY_MS = 24 * 60 * 60 * 1000;
 const MAX_HOLD_SWING_MS = 5 * 24 * 60 * 60 * 1000;
 const MAX_HOLD_SPOT_1D_MS = SPOT_1D_CONFIG.maxHoldDays * 24 * 60 * 60 * 1000;
+const MAX_HOLD_MA200_MS = MA200_RETEST_CONFIG.maxHoldHours * 60 * 60 * 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_HISTORY_RETAINED = 500;
@@ -247,6 +250,7 @@ function normalizeTrackedItem(raw: Partial<TrackedSignalItem>): TrackedSignalIte
     raw.strategyType === "RALLY_REJECTION" ||
     raw.strategyType === "CLEAN_BREAKOUT" ||
     raw.strategyType === "SPOT_1D" ||
+    raw.strategyType === "MA200_RETEST" ||
     raw.strategyType === "PULLBACK_RECLAIM"
       ? raw.strategyType
       : tradeMode === "SPOT_1D"
@@ -257,7 +261,7 @@ function normalizeTrackedItem(raw: Partial<TrackedSignalItem>): TrackedSignalIte
   const stars =
     typeof raw.stars === "number" && Number.isFinite(raw.stars)
       ? Math.max(1, Math.min(5, Math.round(raw.stars)))
-      : tradeMode === "SPOT_1D"
+      : tradeMode === "SPOT_1D" || strategyType === "MA200_RETEST"
         ? 5
         : 3;
 
@@ -468,6 +472,44 @@ export function registerSpot1dSignal(
   return item;
 }
 
+export function registerMa200RetestSignal(
+  candidate: Ma200RetestCandidate,
+  telegramMessageId: number | null = null,
+  recipientMessageIds?: Record<string, number>
+): TrackedSignalItem {
+  state.active = state.active.filter((s) => s.symbol !== candidate.symbol);
+  const item: TrackedSignalItem = {
+    id: `ma200_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    symbol: candidate.symbol,
+    direction: candidate.direction,
+    tradeMode: "SWING",
+    strategyType: "MA200_RETEST",
+    stars: 5,
+    entryPrice: candidate.entryPrice,
+    tp1Price: candidate.tp1Price,
+    tp2Price: candidate.tp2Price,
+    tp3Price: candidate.tp3Price,
+    stopLossPrice: candidate.stopLossPrice,
+    initialStopLossPrice: candidate.stopLossPrice,
+    tp1Hit: false,
+    tp2Hit: false,
+    tp3Hit: false,
+    trailingStep2Active: false,
+    status: "ACTIVE",
+    telegramMessageId: typeof telegramMessageId === "number" ? telegramMessageId : null,
+    recipientMessageIds,
+    sentAt: new Date().toISOString(),
+    closedAt: null,
+    finalPnlPct: null,
+    runnerPnlPct: null,
+    slPostMortemAi: null
+  };
+  state.active.push(item);
+  saveState();
+  upsertTrackedSignalNonBlocking(item);
+  return item;
+}
+
 export function attachSlPostMortemToSignal(signalId: string, aiReason: string): void {
   const hit = state.history.find((s) => s.id === signalId);
   if (hit) {
@@ -532,24 +574,49 @@ export function evaluateTrackedSignals(
     const isMeanRev = sig.strategyType === "MEAN_REV_TREND";
     const isCleanBreakout = sig.strategyType === "CLEAN_BREAKOUT";
     const isSpot1d = sig.strategyType === "SPOT_1D" || sig.tradeMode === "SPOT_1D";
-    const isPrecisionExit = isMeanRev || isCleanBreakout || isSpot1d;
-    const tp1W = isSpot1d
-      ? SPOT_1D_CONFIG.tp1Weight
-      : isMeanRev
-        ? PRECISION_80_CONFIG.tp1Weight
-        : isCleanBreakout
-          ? PRECISION_BREAKOUT_CONFIG.tp1Weight
-          : TP1_WEIGHT;
-    const tp2W = isSpot1d
-      ? SPOT_1D_CONFIG.tp2Weight
-      : isMeanRev
-        ? PRECISION_80_CONFIG.tp2Weight
-        : isCleanBreakout
-          ? PRECISION_BREAKOUT_CONFIG.tp2Weight
-          : TP2_WEIGHT;
-    const splitLabel = isCleanBreakout ? "65/35" : isPrecisionExit ? "70/30" : "60/40";
-    const tp1PctLabel = isCleanBreakout ? "65%" : isPrecisionExit ? "70%" : "60%";
-    const remPctLabel = isCleanBreakout ? "35%" : isPrecisionExit ? "30%" : "40%";
+    const isMa200 = sig.strategyType === "MA200_RETEST";
+    const isPrecisionExit = isMeanRev || isCleanBreakout || isSpot1d || isMa200;
+    const tp1W = isMa200
+      ? MA200_RETEST_CONFIG.tp1Weight
+      : isSpot1d
+        ? SPOT_1D_CONFIG.tp1Weight
+        : isMeanRev
+          ? PRECISION_80_CONFIG.tp1Weight
+          : isCleanBreakout
+            ? PRECISION_BREAKOUT_CONFIG.tp1Weight
+            : TP1_WEIGHT;
+    const tp2W = isMa200
+      ? MA200_RETEST_CONFIG.tp2Weight
+      : isSpot1d
+        ? SPOT_1D_CONFIG.tp2Weight
+        : isMeanRev
+          ? PRECISION_80_CONFIG.tp2Weight
+          : isCleanBreakout
+            ? PRECISION_BREAKOUT_CONFIG.tp2Weight
+            : TP2_WEIGHT;
+    const tp3W = isMa200 ? MA200_RETEST_CONFIG.tp3Weight : 0;
+    const remAfterTp1W = isMa200 ? tp2W + tp3W : tp2W;
+    const splitLabel = isMa200
+      ? "60/25/15"
+      : isCleanBreakout
+        ? "65/35"
+        : isPrecisionExit
+          ? "70/30"
+          : "60/40";
+    const tp1PctLabel = isMa200
+      ? "60%"
+      : isCleanBreakout
+        ? "65%"
+        : isPrecisionExit
+          ? "70%"
+          : "60%";
+    const remPctLabel = isMa200
+      ? "40%"
+      : isCleanBreakout
+        ? "35%"
+        : isPrecisionExit
+          ? "30%"
+          : "40%";
     const dirLabel = isShort ? "SHORT 1x" : "LONG";
     const pnlPct = Number(dirPctDiff(sig.direction, sig.entryPrice, live).toFixed(2));
     const tp1Pct = dirPctDiff(sig.direction, sig.entryPrice, sig.tp1Price);
@@ -557,15 +624,17 @@ export function evaluateTrackedSignals(
     const tp3Pct = dirPctDiff(sig.direction, sig.entryPrice, sig.tp3Price);
     const risk = Math.max(Math.abs(sig.entryPrice - sig.initialStopLossPrice), sig.entryPrice * 0.008);
 
-    // Stage 9.0/9.1 verified Precision exit profiles (MEAN_REV_TREND 70/30, CLEAN_BREAKOUT 65/35, SPOT_1D 70/30):
-    // - TP1 -> moves remaining SL to BE+ (+0.03R / +0.05R profit lock)
-    // - 1.00R triggers +0.45R trailing stop -> TP2 (1.50R / 1.60R)
+    // Stage 9.0/9.1/9.2 verified Precision exit profiles:
+    // - MEAN_REV_TREND 70/30, CLEAN_BREAKOUT 65/35, SPOT_1D 70/30
+    // - MA200_RETEST 60/25/15 TP3 Runner: TP1 -> BE+0.05R | 1.1R -> +0.5R | TP2 (25%) -> SL=TP1 | TP3 (15%) @ 3.0R
     // Legacy Stage 6.2 profile preserved for Pullback/Rally: 60/40, -0.2R soft SL, 2.3R -> +0.5R trail
-    const postTp1Mult = isSpot1d
-      ? SPOT_1D_CONFIG.postTp1SlR
-      : isCleanBreakout
-        ? PRECISION_BREAKOUT_CONFIG.postTp1SlR
-        : PRECISION_80_CONFIG.postTp1SlR;
+    const postTp1Mult = isMa200
+      ? MA200_RETEST_CONFIG.postTp1SlR
+      : isSpot1d
+        ? SPOT_1D_CONFIG.postTp1SlR
+        : isCleanBreakout
+          ? PRECISION_BREAKOUT_CONFIG.postTp1SlR
+          : PRECISION_80_CONFIG.postTp1SlR;
     const softProtectionSl = isPrecisionExit
       ? isShort
         ? roundTrackerPrice(sig.entryPrice - risk * postTp1Mult)
@@ -573,20 +642,24 @@ export function evaluateTrackedSignals(
       : isShort
         ? roundTrackerPrice(sig.entryPrice + risk * 0.2)
         : roundTrackerPrice(sig.entryPrice - risk * 0.2);
-    const trailTrigMult = isSpot1d
-      ? SPOT_1D_CONFIG.trailTriggerR
-      : isMeanRev
-        ? PRECISION_80_CONFIG.trailTriggerR
-        : isCleanBreakout
-          ? PRECISION_BREAKOUT_CONFIG.trailTriggerR
-          : 2.3;
-    const trailLockMult = isSpot1d
-      ? SPOT_1D_CONFIG.trailLockR
-      : isMeanRev
-        ? PRECISION_80_CONFIG.trailLockR
-        : isCleanBreakout
-          ? PRECISION_BREAKOUT_CONFIG.trailLockR
-          : 0.5;
+    const trailTrigMult = isMa200
+      ? MA200_RETEST_CONFIG.trailTriggerR
+      : isSpot1d
+        ? SPOT_1D_CONFIG.trailTriggerR
+        : isMeanRev
+          ? PRECISION_80_CONFIG.trailTriggerR
+          : isCleanBreakout
+            ? PRECISION_BREAKOUT_CONFIG.trailTriggerR
+            : 2.3;
+    const trailLockMult = isMa200
+      ? MA200_RETEST_CONFIG.trailLockR
+      : isSpot1d
+        ? SPOT_1D_CONFIG.trailLockR
+        : isMeanRev
+          ? PRECISION_80_CONFIG.trailLockR
+          : isCleanBreakout
+            ? PRECISION_BREAKOUT_CONFIG.trailLockR
+            : 0.5;
     const trailTriggerPrice = isShort
       ? sig.entryPrice - risk * trailTrigMult
       : sig.entryPrice + risk * trailTrigMult;
@@ -603,10 +676,68 @@ export function evaluateTrackedSignals(
     const tashkentSentTime = formatTashkentTime(sig.sentAt);
 
     // Conservative wick tie-breaker: if a single violent 1m bar hits BOTH initial SL and TP before TP1, count SL first
-    const sameBarSlConflict = !sig.tp1Hit && hitSl && (hitTp1 || hitTp2);
+    const sameBarSlConflict = !sig.tp1Hit && hitSl && (hitTp1 || hitTp2 || hitTp3);
 
-    // 1. Check TP2 / TP3 (Full Win & Close)
-    if (hitTp2 && !sameBarSlConflict) {
+    // 1a. Stage 9.2 MA200_RETEST 3-Tier Runner — TP3 Full Win & Close (60/25/15)
+    if (isMa200 && hitTp3 && !sameBarSlConflict) {
+      sig.tp1Hit = true;
+      sig.tp2Hit = true;
+      sig.tp3Hit = true;
+      sig.status = "TP3_HIT";
+      sig.closedAt = new Date(now).toISOString();
+      const weightedPnl = Number((tp1W * tp1Pct + tp2W * tp2Pct + tp3W * tp3Pct).toFixed(2));
+      sig.finalPnlPct = weightedPnl;
+      sig.runnerPnlPct = Number(tp3Pct.toFixed(2));
+      state.history.unshift(sig);
+      changed = true;
+      alerts.push({
+        signal: sig,
+        eventType: "TP3_HIT",
+        livePrice: live,
+        pnlPct: sig.finalPnlPct,
+        replyToMessageId: sig.telegramMessageId,
+        telegramText: [
+          `🚀 *SIGNAL NATIJASI: ${sig.symbol} (${dirLabel}) — TP3 RUNNER (3.0R) TO'LIQ YOPILDI!*`,
+          ``,
+          `🕒 Signal vaqti: \`${tashkentSentTime}\``,
+          `🎯 Kirish: \`${sig.entryPrice}\` → TP3: \`${sig.tp3Price}\``,
+          `💰 Joriy narx: \`${live}\``,
+          `📈 Sof foyda (60/25/15): *+${sig.finalPnlPct}%* (Runner +${sig.runnerPnlPct}% | 4H MA200)`
+        ].join("\n")
+      });
+      continue;
+    }
+
+    // 1b. Stage 9.2 MA200_RETEST 3-Tier Runner — TP2 Partial Lock (25%), move SL to TP1, keep 15% open for TP3!
+    if (isMa200 && !sig.tp2Hit && hitTp2 && !sameBarSlConflict) {
+      sig.tp1Hit = true;
+      sig.tp2Hit = true;
+      sig.trailingStep2Active = true;
+      sig.stopLossPrice = sig.tp1Price;
+      sig.status = "TP2_HIT";
+      changed = true;
+      const tp2Rounded = Number(tp2Pct.toFixed(2));
+      alerts.push({
+        signal: sig,
+        eventType: "TP2_HIT",
+        livePrice: live,
+        pnlPct: tp2Rounded,
+        replyToMessageId: sig.telegramMessageId,
+        telegramText: [
+          `🔥 *SIGNAL NATIJASI: ${sig.symbol} (${dirLabel}) — 2-TP (TP2) OLINDI! (4H MA200 Runner)*`,
+          ``,
+          `🕒 Signal vaqti: \`${tashkentSentTime}\``,
+          `🎯 Kirish: \`${sig.entryPrice}\` → TP2: \`${sig.tp2Price}\``,
+          `💰 Joriy narx: \`${live}\``,
+          `📈 Foyda: *+${tp2Rounded}%* (60%+25% yopildi) | 🛡️ Qolgan 15% Runner SL TP1 ga (\`${sig.stopLossPrice}\`) ko'tarildi → TP3: \`${sig.tp3Price}\``
+        ].join("\n")
+      });
+      stillActive.push(sig);
+      continue;
+    }
+
+    // 1c. Check TP2 / TP3 (Full Win & Close for 2-Tier strategies)
+    if (!isMa200 && hitTp2 && !sameBarSlConflict) {
       sig.tp1Hit = true;
       sig.tp2Hit = true;
       sig.tp3Hit = hitTp3;
@@ -673,8 +804,8 @@ export function evaluateTrackedSignals(
       continue;
     }
 
-    // 2b. Once TP1 is hit and price crosses trail trigger in favor, upgrade remaining SL to profit lock
-    if (sig.tp1Hit && !sig.trailingStep2Active && hitTrailTrigger) {
+    // 2b. Once TP1 is hit (and before TP2 locks SL to TP1) and price crosses trail trigger in favor, upgrade remaining SL to profit lock
+    if (sig.tp1Hit && !sig.tp2Hit && !sig.trailingStep2Active && hitTrailTrigger) {
       sig.trailingStep2Active = true;
       sig.stopLossPrice = trailStep2Sl;
       changed = true;
@@ -688,8 +819,33 @@ export function evaluateTrackedSignals(
       const rawSlPnl = Number(dirPctDiff(sig.direction, sig.entryPrice, sig.stopLossPrice).toFixed(2));
       sig.runnerPnlPct = rawSlPnl;
 
+      if (isMa200 && sig.tp2Hit) {
+        const weightedPnl = Number((tp1W * tp1Pct + tp2W * tp2Pct + tp3W * rawSlPnl).toFixed(2));
+        sig.finalPnlPct = weightedPnl;
+        sig.status = "TP2_HIT";
+        state.history.unshift(sig);
+        changed = true;
+        const winSign = weightedPnl >= 0 ? "+" : "";
+        alerts.push({
+          signal: sig,
+          eventType: "TP2_HIT",
+          livePrice: live,
+          pnlPct: sig.finalPnlPct,
+          replyToMessageId: sig.telegramMessageId,
+          telegramText: [
+            `✅ *SIGNAL NATIJASI: ${sig.symbol} (${dirLabel}) — FOYDA BILAN YOPILDI (TP1+TP2 + 15% TP1-SL)*`,
+            ``,
+            `🕒 Signal vaqti: \`${tashkentSentTime}\``,
+            `🎯 Kirish: \`${sig.entryPrice}\` → Runner 15% yopilish: \`${sig.stopLossPrice}\``,
+            `💰 Joriy narx: \`${live}\``,
+            `📈 Sof foyda (60/25/15): *${winSign}${sig.finalPnlPct}%*`
+          ].join("\n")
+        });
+        continue;
+      }
+
       if (sig.tp1Hit) {
-        const weightedPnl = Number((tp1W * tp1Pct + tp2W * rawSlPnl).toFixed(2));
+        const weightedPnl = Number((tp1W * tp1Pct + remAfterTp1W * rawSlPnl).toFixed(2));
         sig.finalPnlPct = weightedPnl;
         sig.status = weightedPnl > 0 ? "TP1_HIT" : "BREAKEVEN";
         state.history.unshift(sig);
@@ -740,8 +896,9 @@ export function evaluateTrackedSignals(
     }
 
     // 4. Check Expiry
-    const maxHold =
-      sig.tradeMode === "SPOT_1D"
+    const maxHold = isMa200
+      ? MAX_HOLD_MA200_MS
+      : sig.tradeMode === "SPOT_1D"
         ? MAX_HOLD_SPOT_1D_MS
         : isMeanRev
           ? PRECISION_80_CONFIG.maxHoldHours * 60 * 60 * 1000
@@ -754,8 +911,10 @@ export function evaluateTrackedSignals(
       sig.status = "EXPIRED";
       sig.closedAt = new Date(now).toISOString();
       sig.runnerPnlPct = pnlPct;
-      if (sig.tp1Hit) {
-        sig.finalPnlPct = Number((tp1W * tp1Pct + tp2W * pnlPct).toFixed(2));
+      if (isMa200 && sig.tp2Hit) {
+        sig.finalPnlPct = Number((tp1W * tp1Pct + tp2W * tp2Pct + tp3W * pnlPct).toFixed(2));
+      } else if (sig.tp1Hit) {
+        sig.finalPnlPct = Number((tp1W * tp1Pct + remAfterTp1W * pnlPct).toFixed(2));
       } else {
         sig.finalPnlPct = pnlPct;
       }
@@ -889,6 +1048,7 @@ export function getWeeklySignalReport(now = Date.now()): SignalWeeklyReport {
 
   const stratOrder: SignalStrategyType[] = [
     "MEAN_REV_TREND",
+    "MA200_RETEST",
     "SPOT_1D",
     "PULLBACK_RECLAIM",
     "RALLY_REJECTION",
@@ -925,7 +1085,8 @@ export function getWeeklySignalReport(now = Date.now()): SignalWeeklyReport {
     PULLBACK_RECLAIM: "Pullback-Reclaim",
     RALLY_REJECTION: "Rally-Rejection",
     CLEAN_BREAKOUT: "Clean Breakout",
-    SPOT_1D: "Spot 1D Investor"
+    SPOT_1D: "Spot 1D Investor",
+    MA200_RETEST: "4H MA200/EMA200 Retest"
   };
   const stratLines =
     byStrategy.length > 0

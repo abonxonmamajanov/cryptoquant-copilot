@@ -87,7 +87,7 @@ export function renderDashboardHtml(): string {
             <h1 class="text-base font-extrabold tracking-tight text-white sm:text-lg">CryptoQuant-Copilot</h1>
             <span class="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
               <span class="h-2 w-2 animate-pulse rounded-full bg-emerald-400"></span>
-              PRO 9.1 • Dual Precision + Adaptiv Voronka + 1D Spot + Makro AI
+              PRO 9.2 • Dual Precision + 4H MA200 Retest + BTC/ETH Beta + 1D Spot
             </span>
           </div>
           <p class="text-[11px] font-medium italic text-cyan-300/90 sm:text-xs">

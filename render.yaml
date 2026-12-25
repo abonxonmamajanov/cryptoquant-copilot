@@ -37,6 +37,8 @@ services:
         value: "35"
       - key: SPOT_1D_ENABLED
         value: "true"
+      - key: MA200_RETEST_ENABLED
+        value: "true"
       - key: NY_MACRO_ENABLED
         value: "true"
       - key: LIVE_STRATEGY_PROFILE

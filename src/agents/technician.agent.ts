@@ -709,7 +709,9 @@ export async function runTechnicianAgent(
   const candleBodyAtrRatio = atr14 > 0 ? Number((candleBody / atr14).toFixed(2)) : 0;
   const emaSepPct = ema50 > 0 ? Math.abs(ema21 - ema50) / ema50 : 0;
   const activeBoVolMin = isTier1Liquid
-    ? PRECISION_BREAKOUT_CONFIG.minVolSpike15m
+    ? candidate.leaderImpulseAligned
+      ? 1.5
+      : PRECISION_BREAKOUT_CONFIG.minVolSpike15m
     : PRECISION_BREAKOUT_CONFIG.midcapMinVolSpike15m;
   const activeBoMaxAtrPct = isTier1Liquid
     ? PRECISION_BREAKOUT_CONFIG.maxAtrPct

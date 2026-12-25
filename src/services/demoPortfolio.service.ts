@@ -4,6 +4,7 @@ import { EvaluatedSignalRecord } from "./pipeline.service";
 import { PRECISION_80_CONFIG, PRECISION_BREAKOUT_CONFIG, TradeMode } from "../agents/technician.agent";
 import type { SignalStrategyType } from "../agents/criticRisk.agent";
 import { SPOT_1D_CONFIG } from "../config/spot1d.config";
+import { MA200_RETEST_CONFIG } from "../config/ma200Retest.config";
 import type { Spot1dCandidate } from "./spot1d.service";
 import type { RwaStockAnalysisItem } from "./rwaStocks.service";
 import {
@@ -39,6 +40,7 @@ export interface DemoTradeItem {
   stopLossPrice: number;
   initialStopLossPrice?: number;
   tp1Hit: boolean;
+  tp2Hit?: boolean;
   breakevenActive: boolean;
   trailingStep2Active?: boolean;
   convictionMultiplier?: 0.5 | 1.0 | 1.5;
@@ -110,6 +112,7 @@ const DEMO_TP2_WEIGHT = 0.4;
 const MAX_HOLD_INTRADAY_MS = 24 * 60 * 60 * 1000; // 24h expiry for intraday
 const MAX_HOLD_SWING_MS = 72 * 60 * 60 * 1000; // 72h expiry for swing
 const MAX_HOLD_SPOT_1D_MS = SPOT_1D_CONFIG.maxHoldDays * 24 * 60 * 60 * 1000; // 21d expiry for 1D Spot Pro
+const MAX_HOLD_MA200_MS = MA200_RETEST_CONFIG.maxHoldHours * 60 * 60 * 1000; // 240h (10d) expiry for 4H MA200 Retest
 
 function roundDemoPrice(price: number): number {
   if (!Number.isFinite(price) || price === 0) return 0;
@@ -196,6 +199,7 @@ function normalizeLoadedTrade(t: Partial<DemoTradeItem>): DemoTradeItem {
     stopLossPrice: sl,
     initialStopLossPrice: Number(t.initialStopLossPrice ?? sl),
     tp1Hit: Boolean(t.tp1Hit),
+    tp2Hit: Boolean(t.tp2Hit),
     breakevenActive: Boolean(t.breakevenActive),
     trailingStep2Active: Boolean(t.trailingStep2Active),
     convictionMultiplier: conv,
@@ -301,6 +305,7 @@ function buildDemoTradeItem(
     stopLossPrice: record.technician.stopLossPrice,
     initialStopLossPrice: record.technician.stopLossPrice,
     tp1Hit: false,
+    tp2Hit: false,
     breakevenActive: false,
     trailingStep2Active: false,
     convictionMultiplier,
@@ -326,29 +331,41 @@ function applyClosedTradePnl(
   status: DemoTradeStatus,
   now = Date.now()
 ): void {
-  // Stage 9.0/9.1 MEAN_REV_TREND (70/30), CLEAN_BREAKOUT (65/35) & SPOT_1D (70/30) partial exit math:
+  // Stage 9.0/9.1/9.2 MEAN_REV_TREND (70/30), CLEAN_BREAKOUT (65/35), SPOT_1D (70/30), MA200_RETEST (60/25/15) partial exit math:
   const isMeanRev = trade.strategyType === "MEAN_REV_TREND";
   const isCleanBreakout = trade.strategyType === "CLEAN_BREAKOUT";
   const isSpot1d = trade.strategyType === "SPOT_1D";
-  const tp1W = isSpot1d
-    ? SPOT_1D_CONFIG.tp1Weight
-    : isMeanRev
-      ? PRECISION_80_CONFIG.tp1Weight
-      : isCleanBreakout
-        ? PRECISION_BREAKOUT_CONFIG.tp1Weight
-        : DEMO_TP1_WEIGHT;
-  const tp2W = isSpot1d
-    ? SPOT_1D_CONFIG.tp2Weight
-    : isMeanRev
-      ? PRECISION_80_CONFIG.tp2Weight
-      : isCleanBreakout
-        ? PRECISION_BREAKOUT_CONFIG.tp2Weight
-        : DEMO_TP2_WEIGHT;
+  const isMa200 = trade.strategyType === "MA200_RETEST";
+  const tp1W = isMa200
+    ? MA200_RETEST_CONFIG.tp1Weight
+    : isSpot1d
+      ? SPOT_1D_CONFIG.tp1Weight
+      : isMeanRev
+        ? PRECISION_80_CONFIG.tp1Weight
+        : isCleanBreakout
+          ? PRECISION_BREAKOUT_CONFIG.tp1Weight
+          : DEMO_TP1_WEIGHT;
+  const tp2W = isMa200
+    ? MA200_RETEST_CONFIG.tp2Weight
+    : isSpot1d
+      ? SPOT_1D_CONFIG.tp2Weight
+      : isMeanRev
+        ? PRECISION_80_CONFIG.tp2Weight
+        : isCleanBreakout
+          ? PRECISION_BREAKOUT_CONFIG.tp2Weight
+          : DEMO_TP2_WEIGHT;
+  const tp3W = isMa200 ? MA200_RETEST_CONFIG.tp3Weight : 0;
   let pnlPercent: number;
-  if (trade.tp1Hit) {
+  if (isMa200 && trade.tp2Hit) {
+    const tp1Pct = demoDirPctDiff(trade.direction, trade.entryPrice, trade.tp1Price);
+    const tp2Pct = demoDirPctDiff(trade.direction, trade.entryPrice, trade.tp2Price);
+    const remPct = demoDirPctDiff(trade.direction, trade.entryPrice, exitPrice);
+    pnlPercent = Number((tp1W * tp1Pct + tp2W * tp2Pct + tp3W * remPct).toFixed(2));
+  } else if (trade.tp1Hit) {
     const tp1Pct = demoDirPctDiff(trade.direction, trade.entryPrice, trade.tp1Price);
     const remPct = demoDirPctDiff(trade.direction, trade.entryPrice, exitPrice);
-    pnlPercent = Number((tp1W * tp1Pct + tp2W * remPct).toFixed(2));
+    const remW = isMa200 ? tp2W + tp3W : tp2W;
+    pnlPercent = Number((tp1W * tp1Pct + remW * remPct).toFixed(2));
   } else {
     pnlPercent = Number(demoDirPctDiff(trade.direction, trade.entryPrice, exitPrice).toFixed(2));
   }
@@ -480,6 +497,7 @@ export function openManualSpot1dDemoTrade(
     stopLossPrice: candidate.stopLossPrice,
     initialStopLossPrice: candidate.stopLossPrice,
     tp1Hit: false,
+    tp2Hit: false,
     breakevenActive: false,
     trailingStep2Active: false,
     convictionMultiplier: 1.5,
@@ -541,6 +559,7 @@ export function openManualRwaDemoTrade(
     stopLossPrice: item.stopLossPrice,
     initialStopLossPrice: item.stopLossPrice,
     tp1Hit: false,
+    tp2Hit: false,
     breakevenActive: false,
     trailingStep2Active: false,
     convictionMultiplier: 1.0,
@@ -615,15 +634,18 @@ export function evaluateOpenDemoTrades(
     const isMeanRev = trade.strategyType === "MEAN_REV_TREND";
     const isCleanBreakout = trade.strategyType === "CLEAN_BREAKOUT";
     const isSpot1d = trade.strategyType === "SPOT_1D";
-    const isPrecisionExit = isMeanRev || isCleanBreakout || isSpot1d;
+    const isMa200 = trade.strategyType === "MA200_RETEST";
+    const isPrecisionExit = isMeanRev || isCleanBreakout || isSpot1d || isMa200;
     const baseSl = trade.initialStopLossPrice ?? trade.stopLossPrice;
     const risk = Math.max(Math.abs(trade.entryPrice - baseSl), trade.entryPrice * 0.008);
 
-    const postTp1Mult = isSpot1d
-      ? SPOT_1D_CONFIG.postTp1SlR
-      : isCleanBreakout
-        ? PRECISION_BREAKOUT_CONFIG.postTp1SlR
-        : PRECISION_80_CONFIG.postTp1SlR;
+    const postTp1Mult = isMa200
+      ? MA200_RETEST_CONFIG.postTp1SlR
+      : isSpot1d
+        ? SPOT_1D_CONFIG.postTp1SlR
+        : isCleanBreakout
+          ? PRECISION_BREAKOUT_CONFIG.postTp1SlR
+          : PRECISION_80_CONFIG.postTp1SlR;
     const softProtectionSl = isPrecisionExit
       ? isShort
         ? roundDemoPrice(trade.entryPrice - risk * postTp1Mult)
@@ -631,20 +653,24 @@ export function evaluateOpenDemoTrades(
       : isShort
         ? roundDemoPrice(trade.entryPrice + risk * 0.2)
         : roundDemoPrice(trade.entryPrice - risk * 0.2);
-    const trailTrigMult = isSpot1d
-      ? SPOT_1D_CONFIG.trailTriggerR
-      : isMeanRev
-        ? PRECISION_80_CONFIG.trailTriggerR
-        : isCleanBreakout
-          ? PRECISION_BREAKOUT_CONFIG.trailTriggerR
-          : 2.3;
-    const trailLockMult = isSpot1d
-      ? SPOT_1D_CONFIG.trailLockR
-      : isMeanRev
-        ? PRECISION_80_CONFIG.trailLockR
-        : isCleanBreakout
-          ? PRECISION_BREAKOUT_CONFIG.trailLockR
-          : 0.5;
+    const trailTrigMult = isMa200
+      ? MA200_RETEST_CONFIG.trailTriggerR
+      : isSpot1d
+        ? SPOT_1D_CONFIG.trailTriggerR
+        : isMeanRev
+          ? PRECISION_80_CONFIG.trailTriggerR
+          : isCleanBreakout
+            ? PRECISION_BREAKOUT_CONFIG.trailTriggerR
+            : 2.3;
+    const trailLockMult = isMa200
+      ? MA200_RETEST_CONFIG.trailLockR
+      : isSpot1d
+        ? SPOT_1D_CONFIG.trailLockR
+        : isMeanRev
+          ? PRECISION_80_CONFIG.trailLockR
+          : isCleanBreakout
+            ? PRECISION_BREAKOUT_CONFIG.trailLockR
+            : 0.5;
     const trailTriggerPrice = isShort
       ? trade.entryPrice - risk * trailTrigMult
       : trade.entryPrice + risk * trailTrigMult;
@@ -659,6 +685,7 @@ export function evaluateOpenDemoTrades(
       ? livePrice <= trailTriggerPrice && livePrice > trade.takeProfitPrice
       : livePrice >= trailTriggerPrice && livePrice < trade.takeProfitPrice;
     const hitTp2 = isShort ? livePrice <= trade.takeProfitPrice : livePrice >= trade.takeProfitPrice;
+    const hitTp3 = isShort ? livePrice <= trade.tp3Price : livePrice >= trade.tp3Price;
     const hitSl = isShort ? livePrice >= trade.stopLossPrice : livePrice <= trade.stopLossPrice;
 
     // 1. Check TP1 Partial Exit + BE+ / Soft 0.2R SL protection
@@ -677,8 +704,8 @@ export function evaluateOpenDemoTrades(
       continue;
     }
 
-    // 1b. Upgrade remaining SL to profit lock once price crosses trail trigger
-    if (trade.tp1Hit && !trade.trailingStep2Active && hitTrailZone) {
+    // 1b. Upgrade remaining SL to profit lock once price crosses trail trigger (before TP2)
+    if (trade.tp1Hit && !trade.tp2Hit && !trade.trailingStep2Active && hitTrailZone) {
       trade.trailingStep2Active = true;
       trade.stopLossPrice = trailStep2Sl;
       mutated = true;
@@ -686,10 +713,23 @@ export function evaluateOpenDemoTrades(
       continue;
     }
 
+    // 1c. Stage 9.2 MA200_RETEST: TP2 locks 25%, moves SL to TP1, keeps 15% open for TP3
+    if (isMa200 && !trade.tp2Hit && hitTp2 && !hitTp3) {
+      trade.tp1Hit = true;
+      trade.tp2Hit = true;
+      trade.breakevenActive = true;
+      trade.trailingStep2Active = true;
+      trade.stopLossPrice = trade.tp1Price;
+      mutated = true;
+      stillOpen.push(trade);
+      continue;
+    }
+
     let closeStatus: DemoTradeStatus | null = null;
     let exitPrice = livePrice;
-    const maxHoldMs =
-      trade.strategyType === "SPOT_1D"
+    const maxHoldMs = isMa200
+      ? MAX_HOLD_MA200_MS
+      : trade.strategyType === "SPOT_1D"
         ? MAX_HOLD_SPOT_1D_MS
         : isMeanRev
           ? PRECISION_80_CONFIG.maxHoldHours * 60 * 60 * 1000
@@ -699,13 +739,18 @@ export function evaluateOpenDemoTrades(
               ? MAX_HOLD_SWING_MS
               : MAX_HOLD_INTRADAY_MS;
 
-    if (hitTp2) {
+    if (isMa200 && hitTp3) {
+      trade.tp1Hit = true;
+      trade.tp2Hit = true;
+      closeStatus = "TP_HIT";
+      exitPrice = trade.tp3Price;
+    } else if (!isMa200 && hitTp2) {
       trade.tp1Hit = true;
       closeStatus = "TP_HIT";
       exitPrice = trade.takeProfitPrice;
     } else if (hitSl) {
       if (trade.tp1Hit) {
-        closeStatus = trade.trailingStep2Active ? "TP_HIT" : "BREAKEVEN_EXIT";
+        closeStatus = trade.trailingStep2Active || trade.tp2Hit ? "TP_HIT" : "BREAKEVEN_EXIT";
         exitPrice = trade.stopLossPrice;
       } else {
         closeStatus = "SL_HIT";

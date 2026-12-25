@@ -10,6 +10,13 @@ import {
 } from "../services/mexcClient.service";
 import { getActiveDirectionFilter } from "../services/subscription.service";
 import { isTokenizedStockSymbol } from "../services/rwaStocks.service";
+import {
+  BTC_ECOSYSTEM_SYMBOLS,
+  classifyCoinLeaderAffinity,
+  ETH_ECOSYSTEM_SYMBOLS,
+  getDualLeaderState,
+  LeaderGroup
+} from "../services/btcEthBeta.service";
 
 const STABLECOIN_BASES = new Set([
   "USDT", "USDC", "FDUSD", "TUSD", "DAI", "USDD", "USDP", "BUSD",
@@ -68,6 +75,9 @@ export interface ScoutCandidate {
   candleBodyAtrRatio?: number;
   isWildcard?: boolean;
   techPrefilterPassed?: boolean;
+  leaderGroup?: LeaderGroup;
+  leaderBadgeUz?: string;
+  leaderImpulseAligned?: boolean;
   reasons: string[];
   detectedAt: string;
 }
@@ -210,10 +220,11 @@ export async function runScoutScan(
   options?: ScoutScanOptions
 ): Promise<ScoutScanSnapshot> {
   const started = Date.now();
-  const [allTickers, binanceVolMap, mexcFutMap] = await Promise.all([
+  const [allTickers, binanceVolMap, mexcFutMap, dualLeader] = await Promise.all([
     preloadedTickers ? Promise.resolve(preloadedTickers) : fetchMexcTickers24h(),
     getCachedBinanceGlobalVolumes24h().catch(() => new Map<string, number>()),
-    getCachedMexcFuturesMap().catch(() => new Map<string, { amount24Usd: number }>())
+    getCachedMexcFuturesMap().catch(() => new Map<string, { amount24Usd: number }>()),
+    getDualLeaderState().catch(() => null)
   ]);
   const usdtTickers = allTickers.filter((t) => t.symbol.endsWith("USDT"));
   const dirFilter = getActiveDirectionFilter();
@@ -227,6 +238,10 @@ export async function runScoutScan(
     const futVol = mexcFutMap.get(t.symbol)?.amount24Usd ?? 0;
     return Math.max(t.quoteVolume, binVol, futVol * 0.5);
   };
+
+  // Stage 9.2: When BTC or ETH triggers a strong 1H move, ensure their ecosystem beta coins are ALWAYS included!
+  const btcImpulseActive = dualLeader ? dualLeader.btc.impulseDir1h !== "NEUTRAL" : false;
+  const ethImpulseActive = dualLeader ? dualLeader.eth.impulseDir1h !== "NEUTRAL" : false;
 
   const eligible: MexcTicker24h[] = [];
   const adaptivePool: MexcTicker24h[] = [];
@@ -243,8 +258,12 @@ export async function runScoutScan(
     const passesGlobalBridge =
       t.quoteVolume >= GLOBAL_BRIDGE_MIN_MEXC_VOL &&
       (binVol >= GLOBAL_BRIDGE_MIN_BINANCE_VOL || futVol >= GLOBAL_BRIDGE_MIN_FUTURES_VOL);
+    const passesLeaderBetaAuto =
+      t.quoteVolume >= GLOBAL_BRIDGE_MIN_MEXC_VOL &&
+      ((ethImpulseActive && ETH_ECOSYSTEM_SYMBOLS.has(t.symbol)) ||
+        (btcImpulseActive && BTC_ECOSYSTEM_SYMBOLS.has(t.symbol)));
 
-    if (t.quoteVolume >= minVol || passesGlobalBridge) {
+    if (t.quoteVolume >= minVol || passesGlobalBridge || passesLeaderBetaAuto) {
       eligible.push(t);
     } else if (t.quoteVolume >= ADAPTIVE_FALLBACK_VOLUME_24H) {
       adaptivePool.push(t);
@@ -260,8 +279,8 @@ export async function runScoutScan(
     }
   }
 
-  // Stage 9.1 Adaptive Multi-Tier Broad Universe:
-  // 1. Sort Primary (MEXC >= minVol OR Global Blue-Chip Bridge) by global liquidity
+  // Stage 9.1/9.2 Adaptive Multi-Tier Broad Universe:
+  // 1. Sort Primary (MEXC >= minVol OR Global Blue-Chip Bridge OR Active BTC/ETH Beta) by global liquidity
   let primaryUniverse = [...eligible]
     .sort((a, b) => globalVolFor(b) - globalVolFor(a))
     .slice(0, maxPrimary);
@@ -354,19 +373,34 @@ export async function runScoutScan(
         const effectiveLiq = Math.max(ticker.quoteVolume, binVol * 0.5, futVol * 0.25);
         const isTier1 = effectiveLiq >= 1_500_000;
 
+        // Stage 9.2 Automatic BTC/ETH Ecosystem & Dynamic Beta Correlation Affinity
+        const affinity = classifyCoinLeaderAffinity(ticker.symbol, klines, dualLeader);
+        const primaryLeaderImpulse = dualLeader
+          ? affinity.primaryLeader === "ETH"
+            ? dualLeader.eth.impulseDir1h
+            : dualLeader.btc.impulseDir1h
+          : "NEUTRAL";
+        const isBetaLinked =
+          affinity.group === "ETH_BETA" ||
+          affinity.group === "BTC_BETA" ||
+          affinity.isDynamicCorrelated;
+        const leaderImpulseBull = isBetaLinked && primaryLeaderImpulse === "BULLISH";
+        const leaderImpulseBear = isBetaLinked && primaryLeaderImpulse === "BEARISH";
+
         const quickRsi = calcQuickRsi14(closes, 14);
         const abs24h = Math.abs(ticker.priceChangePercent);
 
-        // Stage 9.1 Fast Technical Pre-filter: Precision Clean Breakout OR Legacy Pullback-Reclaim
+        // Stage 9.1/9.2 Fast Technical Pre-filter: Precision Clean Breakout OR Legacy Pullback-Reclaim
         const bullRibbon = ema9 > ema21 && ema21 > ema50 && ema21Rising;
         const bearRibbon = ema9 < ema21 && ema21 < ema50 && ema21Falling;
-        const reqBoVol = isTier1 ? 1.8 : 2.0;
+        const reqBoVolLong = isTier1 ? (leaderImpulseBull ? 1.5 : 1.8) : 2.0;
+        const reqBoVolShort = isTier1 ? (leaderImpulseBear ? 1.5 : 1.8) : 2.0;
 
         const isLongBreakout15m =
           bullRibbon &&
           latest.close > resistance18 &&
           latest.close > latest.open &&
-          volumeSpikeRatio15m >= reqBoVol &&
+          volumeSpikeRatio15m >= reqBoVolLong &&
           candleBodyAtrRatio >= 0.8 &&
           quickRsi >= 52 &&
           quickRsi <= 68 &&
@@ -375,7 +409,7 @@ export async function runScoutScan(
           bearRibbon &&
           latest.close < support18 &&
           latest.close < latest.open &&
-          volumeSpikeRatio15m >= reqBoVol &&
+          volumeSpikeRatio15m >= reqBoVolShort &&
           candleBodyAtrRatio >= 0.8 &&
           quickRsi >= 32 &&
           quickRsi <= 48 &&
@@ -438,7 +472,7 @@ export async function runScoutScan(
             ? "SHORT"
             : null;
 
-        // Stage 9.1 Dual Precision Engine: MEAN_REV_TREND + PRECISION CLEAN_BREAKOUT
+        // Stage 9.1/9.2 Dual Precision Engine: MEAN_REV_TREND + PRECISION CLEAN_BREAKOUT
         const isPrecisionOnly = env.LIVE_STRATEGY_PROFILE === "PRECISION_80";
         const passesLong =
           (isPrecisionOnly
@@ -451,6 +485,8 @@ export async function runScoutScan(
             : quickMeanRevShort || quickRallyShort || isShortBreakdown15m) &&
           dirFilter !== "LONG";
         const techPrefilterPassed = passesLong || passesShort;
+        const leaderImpulseAligned =
+          (passesLong && leaderImpulseBull) || (passesShort && leaderImpulseBear);
 
         const priceChange24hPct = Number(ticker.priceChangePercent.toFixed(2));
         const isBearCandidate = passesShort || (!passesLong && priceChange24hPct < -0.5);
@@ -504,8 +540,9 @@ export async function runScoutScan(
             : 8;
 
         const prefilterBonus = techPrefilterPassed ? 10 : 0;
+        const leaderBetaBonus = leaderImpulseAligned ? 5 : 0;
         const scoutScore = Math.round(
-          clamp(volPoints + breakoutPoints + momPoints + liqPoints + prefilterBonus, 0, 100)
+          clamp(volPoints + breakoutPoints + momPoints + liqPoints + prefilterBonus + leaderBetaBonus, 0, 100)
         );
 
         const reasons: string[] = [];
@@ -521,6 +558,9 @@ export async function runScoutScan(
           reasons.push(`15m EMA9/21 Pullback-Reclaim (LONG)`);
         } else if (quickRallyShort) {
           reasons.push(`15m EMA9/21 Rally-Rejection (SHORT)`);
+        }
+        if (leaderImpulseAligned) {
+          reasons.push(`${affinity.badgeUz} • ${affinity.primaryLeader} impulsi bilan hamohang`);
         }
         if (priceChange24hPct >= 0.5 && priceChange24hPct <= 12) {
           reasons.push(`Sog'lom LONG trend zonasi (+${priceChange24hPct}%)`);
@@ -578,6 +618,9 @@ export async function runScoutScan(
           candleBodyAtrRatio,
           isWildcard: wildcardSet.has(ticker.symbol),
           techPrefilterPassed,
+          leaderGroup: affinity.group,
+          leaderBadgeUz: affinity.badgeUz,
+          leaderImpulseAligned,
           reasons,
           detectedAt: new Date(now).toISOString()
         };
@@ -598,11 +641,14 @@ export async function runScoutScan(
   const allEvaluated = evaluated.filter((c): c is ScoutCandidate => c !== null);
   const prefilterPassedCount = allEvaluated.filter((c) => c.techPrefilterPassed).length;
 
-  // Bubble real technical setups (Mean-Rev/Breakout/Pullback) to top, then sort by scoutScore
+  // Bubble real technical setups (and active BTC/ETH beta-aligned setups) to top, then sort by scoutScore
   const sorted = allEvaluated.sort((a, b) => {
     const aPass = a.techPrefilterPassed ? 1 : 0;
     const bPass = b.techPrefilterPassed ? 1 : 0;
     if (aPass !== bPass) return bPass - aPass;
+    const aBeta = a.leaderImpulseAligned ? 1 : 0;
+    const bBeta = b.leaderImpulseAligned ? 1 : 0;
+    if (aBeta !== bBeta) return bBeta - aBeta;
     return b.scoutScore - a.scoutScore;
   });
 

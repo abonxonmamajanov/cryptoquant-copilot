@@ -20,6 +20,7 @@ const envSchema = z.object({
   PUBLIC_APP_URL: z.string().optional().default("https://cryptoquant-copilot.onrender.com"),
   RWA_ENABLED: z.string().optional().default("true"),
   SPOT_1D_ENABLED: z.string().optional().default("true"),
+  MA200_RETEST_ENABLED: z.string().optional().default("true"),
   NY_MACRO_ENABLED: z.string().optional().default("true"),
   OWNER_ONLY_MODE: z.string().optional().default("true"),
   SCOUT_MIN_QUOTE_VOLUME_24H: z.coerce.number().default(500_000),

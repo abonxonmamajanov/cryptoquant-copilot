@@ -16,6 +16,7 @@ import {
   runMacroFlowAgent,
   MacroFlowResult
 } from "../agents/macroFlow.agent";
+import { getDualLeaderState } from "./btcEthBeta.service";
 import { runCriticRiskAgent, CriticRiskResult } from "../agents/criticRisk.agent";
 import {
   broadcastToExtraSubscribers,
@@ -300,16 +301,35 @@ export async function runFiveAgentPipeline(scoutOptions?: ScoutScanOptions): Pro
   const monitorRes = await runFastMonitorCycle();
   const { allTickers, tp1BreakevenThisRun, closedTradesThisRun, signalAlertsThisRun } = monitorRes;
 
-  // 2. Stage 9.1 Adaptive Multi-Tier Scout Scan (1 lightweight 15m call per coin, cached for Technician)
-  const scoutSnapshot = await runScoutScan(allTickers, scoutOptions);
+  // 2. Stage 9.1/9.2 Adaptive Multi-Tier Scout Scan + Dual BTC/ETH Leader State
+  const [scoutSnapshot, dualLeader] = await Promise.all([
+    runScoutScan(allTickers, scoutOptions),
+    getDualLeaderState().catch(() => null)
+  ]);
   pushActivityLog(
     "SCOUT",
     "INFO",
     `Adaptiv voronka tugadi: ${scoutSnapshot.deepScannedCount} ta koin skanerlandi (${scoutSnapshot.prefilterPassedCount ?? 0} ta 15m nomzod, ${scoutSnapshot.durationMs}ms)`
   );
 
-  // Select all pre-filtered technical setups (up to 30), plus top 6 fallback candidates for telemetry visibility
-  const prefiltered = scoutSnapshot.candidates.filter((c) => c.techPrefilterPassed);
+  if (dualLeader && dualLeader.activeLeaderImpulse !== "NONE") {
+    const betaHits = scoutSnapshot.candidates.filter((c) => c.leaderImpulseAligned).length;
+    pushActivityLog(
+      "BETA",
+      "INFO",
+      `⚡ BTC/ETH impuls (${dualLeader.activeLeaderImpulse}): BTC ${dualLeader.btc.change1hPct >= 0 ? "+" : ""}${dualLeader.btc.change1hPct}% | ETH ${dualLeader.eth.change1hPct >= 0 ? "+" : ""}${dualLeader.eth.change1hPct}% → ${betaHits} ta aloqador beta-nomzod 5-Agentga ustuvor uzatildi`
+    );
+  }
+
+  // Select all pre-filtered technical setups (prioritizing BTC/ETH impulse-aligned beta coins first), plus top 6 fallback
+  const prefiltered = scoutSnapshot.candidates
+    .filter((c) => c.techPrefilterPassed)
+    .sort((a, b) => {
+      const aBeta = a.leaderImpulseAligned ? 1 : 0;
+      const bBeta = b.leaderImpulseAligned ? 1 : 0;
+      if (aBeta !== bBeta) return bBeta - aBeta;
+      return b.scoutScore - a.scoutScore;
+    });
   const evaluationPool: ScoutCandidate[] = [
     ...prefiltered.slice(0, MAX_PREFILTER_TO_TECHNICIAN)
   ];

@@ -6,6 +6,12 @@ import {
 } from "../services/mexcClient.service";
 import { resilientHttpsAgent } from "../services/marketHealth.service";
 import { calcAdx14 } from "./technician.agent";
+import { getCachedScoutKlines15m } from "./scout.agent";
+import {
+  classifyCoinLeaderAffinity,
+  getDualLeaderState,
+  LeaderGroup
+} from "../services/btcEthBeta.service";
 
 export type TrendRegime = "BULLISH" | "NEUTRAL" | "BEARISH";
 
@@ -18,6 +24,18 @@ export interface MacroFlowResult {
   btcBelow1hEma50?: boolean;
   btcAbove4hEma50?: boolean;
   btcBelow4hEma50?: boolean;
+  ethChange1hPct?: number;
+  ethTrend1h?: TrendRegime;
+  ethTrend4h?: TrendRegime;
+  ethAbove1hEma50?: boolean;
+  ethBelow1hEma50?: boolean;
+  ethAbove4hEma50?: boolean;
+  ethBelow4hEma50?: boolean;
+  leaderGroup?: LeaderGroup;
+  leaderBadgeUz?: string;
+  leaderImpulseActive?: boolean;
+  leaderImpulseDir?: TrendRegime;
+  leaderCorr?: number | null;
   above1hEma50?: boolean;
   below1hEma50?: boolean;
   above4hEma50?: boolean;
@@ -353,7 +371,7 @@ export async function getBtcMacroState(): Promise<BtcMacroSnapshot> {
 
 export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult> {
   const started = Date.now();
-  const [book, binanceBook, btcMacro, trend1hInfo, trend4hInfo, fundingRatePct, oiSnap] =
+  const [book, binanceBook, btcMacro, trend1hInfo, trend4hInfo, fundingRatePct, oiSnap, dualLeader] =
     await Promise.all([
       fetchMexcOrderBook(symbol, 20).catch(() => null),
       fetchBinanceOrderBookDepth(symbol),
@@ -361,8 +379,17 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
       detectTimeframeTrend(symbol, "1h"),
       detectTimeframeTrend(symbol, "4h"),
       getFundingRatePct(symbol),
-      getOpenInterestSnapshot(symbol)
+      getOpenInterestSnapshot(symbol),
+      getDualLeaderState().catch(() => null)
     ]);
+
+  const affinity = classifyCoinLeaderAffinity(symbol, getCachedScoutKlines15m(symbol), dualLeader);
+  const ethSnap = dualLeader?.eth ?? null;
+  const primaryLeaderSnap =
+    affinity.primaryLeader === "ETH" && ethSnap ? ethSnap : dualLeader?.btc ?? null;
+  const leaderImpulseDir: TrendRegime = primaryLeaderSnap?.impulseDir1h ?? "NEUTRAL";
+  const leaderImpulseActive = leaderImpulseDir !== "NEUTRAL";
+  const leaderCorr = affinity.primaryLeader === "ETH" ? affinity.corrEth : affinity.corrBtc;
 
   const trend1h = trend1hInfo.regime;
   const trend4h = trend4hInfo.regime;
@@ -443,7 +470,11 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
     typeof oiSnap.change1hPct === "number"
       ? `, OI 1s: ${oiSnap.change1hPct >= 0 ? "+" : ""}${oiSnap.change1hPct}%`
       : "";
-  const summary = `BTC 1s: ${btcChange1hPct >= 0 ? "+" : ""}${btcChange1hPct}% (${btcMacro.trend1h}/${btcMacro.trend4h}), 1H/4H: ${trend1h}/${trend4h}, Bid/Ask: ${bidAskRatio}x (${exchanges.join("+")}), Spread: ${spreadPct}%${oiTag}`;
+  const ethTag =
+    ethSnap && affinity.group === "ETH_BETA"
+      ? `, ETH 1s: ${ethSnap.change1hPct >= 0 ? "+" : ""}${ethSnap.change1hPct}%`
+      : "";
+  const summary = `BTC 1s: ${btcChange1hPct >= 0 ? "+" : ""}${btcChange1hPct}% (${btcMacro.trend1h}/${btcMacro.trend4h})${ethTag}, 1H/4H: ${trend1h}/${trend4h}, Bid/Ask: ${bidAskRatio}x (${exchanges.join("+")}), Spread: ${spreadPct}%${oiTag}`;
 
   return {
     symbol,
@@ -454,6 +485,18 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
     btcBelow1hEma50: btcMacro.below1hEma50,
     btcAbove4hEma50: btcMacro.above4hEma50,
     btcBelow4hEma50: btcMacro.below4hEma50,
+    ethChange1hPct: ethSnap?.change1hPct,
+    ethTrend1h: ethSnap?.trend1h,
+    ethTrend4h: ethSnap?.trend4h,
+    ethAbove1hEma50: ethSnap?.above1hEma50,
+    ethBelow1hEma50: ethSnap?.below1hEma50,
+    ethAbove4hEma50: ethSnap?.above4hEma50,
+    ethBelow4hEma50: ethSnap?.below4hEma50,
+    leaderGroup: affinity.group,
+    leaderBadgeUz: affinity.badgeUz,
+    leaderImpulseActive,
+    leaderImpulseDir,
+    leaderCorr,
     above1hEma50,
     below1hEma50,
     above4hEma50,

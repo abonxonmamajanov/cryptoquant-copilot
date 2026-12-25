@@ -11,6 +11,8 @@ export interface ActivityLogEntry {
     | "ALERT"
     | "NEWS"
     | "SPOT_1D"
+    | "MA200_4H"
+    | "BETA"
     | "WATCH";
   level: "INFO" | "SUCCESS" | "WARN" | "ALERT";
   message: string;

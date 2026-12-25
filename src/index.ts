@@ -86,6 +86,17 @@ import {
   stopSpot1dScheduler,
   triggerSpot1dScanNow
 } from "./services/spot1dScheduler.service";
+import { getLatestMa200RetestSnapshot } from "./services/ma200Retest.service";
+import {
+  getMa200SchedulerStats,
+  startMa200RetestScheduler,
+  stopMa200RetestScheduler,
+  triggerMa200RetestScanNow
+} from "./services/ma200Scheduler.service";
+import {
+  getDualLeaderState,
+  getLatestDualLeaderState
+} from "./services/btcEthBeta.service";
 import {
   fetchNyMacroSnapshot,
   getLatestNyMacroSnapshot,
@@ -129,6 +140,7 @@ app.use(
     "/api/chart",
     "/api/reports/pdf",
     "/api/pipeline/run",
+    "/api/ma200/scan",
     "/api/portfolio/buy",
     "/api/portfolio/close",
     "/api/alerts",
@@ -153,6 +165,7 @@ app.get("/health", (_req, res) => {
   const tracker = getSignalTrackerSummary();
   const wallStreetCircuitBreaker = getWallStreetCircuitBreakerStatus();
   const unifiedCircuitBreaker = getUnifiedCircuitBreakerStatus();
+  const dualLeader = getLatestDualLeaderState();
   res.status(200).json({
     service: "cryptoquant-copilot",
     stage: "stage-6.2-dual-direction-1x-short",
@@ -161,6 +174,7 @@ app.get("/health", (_req, res) => {
     stage8_2: "stage-8.2-smart-coin-radar",
     stage9_0: "stage-9.0-precision-spot1d-macro-intel",
     stage9_1: "stage-9.1-allweather-dual-precision-funnel",
+    stage9_2: "stage-9.2-ma200-retest-btc-eth-beta",
     strategyProfile: env.LIVE_STRATEGY_PROFILE,
     status: "ok",
     coinWatchCount: listWatchedCoins().length,
@@ -177,6 +191,17 @@ app.get("/health", (_req, res) => {
     wallStreetCircuitBreaker,
     unifiedCircuitBreaker,
     spot1dModule: getSpot1dSchedulerStats(),
+    ma200Module: getMa200SchedulerStats(),
+    dualLeader: dualLeader
+      ? {
+          fetchedAt: dualLeader.fetchedAt,
+          dual1dRegime: dualLeader.dual1dRegime,
+          activeLeaderImpulse: dualLeader.activeLeaderImpulse,
+          btc1hPct: dualLeader.btc.change1hPct,
+          eth1hPct: dualLeader.eth.change1hPct,
+          summaryUz: dualLeader.summaryUz
+        }
+      : null,
     nyMacroModule: {
       enabled: isNyMacroEnabled(),
       lastFetchedAt: getLatestNyMacroSnapshot()?.fetchedAt ?? null
@@ -285,6 +310,48 @@ app.get("/api/spot1d/latest", async (req, res) => {
     });
   } catch {
     res.status(500).json({ ok: false, error: "1D Spot skaner ma'lumotini olishda xatolik." });
+  }
+});
+
+app.get("/api/ma200/latest", async (req, res) => {
+  try {
+    let snapshot = getLatestMa200RetestSnapshot();
+    if (String(req.query.refresh || "") === "1") {
+      snapshot = await triggerMa200RetestScanNow(false);
+    }
+    res.status(200).json({
+      ok: true,
+      scheduler: getMa200SchedulerStats(),
+      snapshot
+    });
+  } catch {
+    res.status(500).json({ ok: false, error: "4H MA200/EMA200 skaner ma'lumotini olishda xatolik." });
+  }
+});
+
+app.post("/api/ma200/scan", async (_req, res) => {
+  try {
+    const snapshot = await triggerMa200RetestScanNow(false);
+    res.status(200).json({
+      ok: true,
+      scheduler: getMa200SchedulerStats(),
+      snapshot
+    });
+  } catch {
+    res.status(500).json({ ok: false, error: "4H MA200/EMA200 skanerlashda xatolik." });
+  }
+});
+
+app.get("/api/leaders/beta", async (req, res) => {
+  try {
+    const forceRefresh = String(req.query.refresh || "") === "1";
+    const dualLeader = await getDualLeaderState(forceRefresh);
+    res.status(200).json({
+      ok: true,
+      dualLeader
+    });
+  } catch {
+    res.status(500).json({ ok: false, error: "BTC/ETH lider holatini olishda xatolik." });
   }
 });
 
@@ -726,13 +793,14 @@ app.use(safeErrorHandler);
 if (require.main === module) {
   const server = app.listen(env.PORT, () => {
     console.log(
-      `[CryptoQuant-Copilot] Stage 9.0 (Tiered Precision-80 + All-Weather 1D Spot Pro + Proactive Macro News Intel + Smart Coin Radar + RWA) running on port ${env.PORT}`
+      `[CryptoQuant-Copilot] Stage 9.2 (Dual Precision + 4H MA200/EMA200 Retest + BTC/ETH Beta Leader + 1D Spot Pro + Makro AI) running on port ${env.PORT}`
     );
     void hydrateAllStateFromDb().finally(() => {
       startMacroNewsCalendarScheduler();
       startMacroNewsBriefScheduler();
       startScoutScheduler(60_000);
       startSpot1dScheduler(30 * 60 * 1000);
+      startMa200RetestScheduler(30 * 60 * 1000);
       startRwaScheduler(300_000);
       startNyMacroScheduler();
       startDailyReportScheduler();
@@ -748,6 +816,7 @@ if (require.main === module) {
 
     stopScoutScheduler();
     stopSpot1dScheduler();
+    stopMa200RetestScheduler();
     stopRwaScheduler();
     stopNyMacroScheduler();
     stopMacroNewsBriefScheduler();
