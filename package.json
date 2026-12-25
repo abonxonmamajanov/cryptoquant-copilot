@@ -28,6 +28,7 @@
     "verify:stage8_1": "tsx scripts/replay_90day_real_sim.ts",
     "verify:stage8_2": "tsx scripts/e2e_stage8_2_watch.ts",
     "verify:stage9_0": "tsx scripts/e2e_stage9_0_verify.ts",
+    "verify:stage9_1": "tsx scripts/e2e_stage9_1_verify.ts",
     "replay:7d": "tsx scripts/replay_7day_live_sim.ts",
     "replay:30d": "tsx scripts/replay_30day_ab_sim.ts",
     "replay:90d": "tsx scripts/replay_90day_real_sim.ts",

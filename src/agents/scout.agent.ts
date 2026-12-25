@@ -3,6 +3,8 @@ import {
   fetchMexcKlines,
   fetchMexcTickers24h,
   getActiveMexcMirror,
+  getCachedBinanceGlobalVolumes24h,
+  getCachedMexcFuturesMap,
   MexcKline,
   MexcTicker24h
 } from "../services/mexcClient.service";
@@ -19,9 +21,17 @@ const STABLECOIN_BASES = new Set([
 const LEVERAGED_SUFFIXES = ["3L", "3S", "5L", "5S", "2L", "2S", "UP", "DOWN", "BULL", "BEAR"];
 const BLOCKED_BASE_SUBSTRINGS = ["GOLD", "PAXG", "XAUT", "USOON"];
 
-// Stage 9.0 Broad Precision Funnel defaults ($500K+ Primary + 35 Wildcards down to $250K = ~70-85 liquid MEXC coins)
-const MIN_QUOTE_VOLUME_24H = Math.max(250_000, env.SCOUT_MIN_QUOTE_VOLUME_24H || 500_000);
-const WILDCARD_MIN_QUOTE_VOLUME_24H = 250_000;
+// Stage 9.1 Adaptive Multi-Tier Precision Funnel:
+// - Primary: MEXC Spot >= $500K OR Global Blue-Chip Bridge (MEXC >= $50K & Binance >= $2M or MEXC Futures >= $5M)
+// - Adaptive Floor: If primary < 140 coins (bear/holiday low volume), auto-expand down to $150K MEXC Spot
+// - Wildcards: up to 35 active movers ($80K-$150K, 2%-18% 24h move) — protected downstream by Critic MEXC Order-Book Depth Wall!
+const MIN_QUOTE_VOLUME_24H = Math.max(100_000, env.SCOUT_MIN_QUOTE_VOLUME_24H || 500_000);
+const ADAPTIVE_MIN_PRIMARY_TARGET = 140;
+const ADAPTIVE_FALLBACK_VOLUME_24H = 150_000;
+const GLOBAL_BRIDGE_MIN_MEXC_VOL = 50_000;
+const GLOBAL_BRIDGE_MIN_BINANCE_VOL = 2_000_000;
+const GLOBAL_BRIDGE_MIN_FUTURES_VOL = 5_000_000;
+const WILDCARD_MIN_QUOTE_VOLUME_24H = 80_000;
 const MAX_UNIVERSE_PRIMARY = Math.max(40, Math.min(400, env.SCOUT_MAX_UNIVERSE || 280));
 const WILDCARD_SLOTS = Math.max(0, Math.min(60, env.SCOUT_WILDCARD_SLOTS ?? 35));
 const SCOUT_CONCURRENCY = 8;
@@ -45,6 +55,7 @@ export interface ScoutCandidate {
   lastPrice: number;
   priceChange24hPct: number;
   quoteVolume24hUsd: number;
+  globalQuoteVolume24hUsd?: number;
   volumeSpikeRatio15m: number;
   momentum15mPct: number;
   scoutScore: number;
@@ -199,7 +210,11 @@ export async function runScoutScan(
   options?: ScoutScanOptions
 ): Promise<ScoutScanSnapshot> {
   const started = Date.now();
-  const allTickers = preloadedTickers ?? (await fetchMexcTickers24h());
+  const [allTickers, binanceVolMap, mexcFutMap] = await Promise.all([
+    preloadedTickers ? Promise.resolve(preloadedTickers) : fetchMexcTickers24h(),
+    getCachedBinanceGlobalVolumes24h().catch(() => new Map<string, number>()),
+    getCachedMexcFuturesMap().catch(() => new Map<string, { amount24Usd: number }>())
+  ]);
   const usdtTickers = allTickers.filter((t) => t.symbol.endsWith("USDT"));
   const dirFilter = getActiveDirectionFilter();
 
@@ -207,7 +222,14 @@ export async function runScoutScan(
   const maxPrimary = options?.maxPrimary ?? MAX_UNIVERSE_PRIMARY;
   const wildcardSlots = options?.wildcardSlots ?? WILDCARD_SLOTS;
 
+  const globalVolFor = (t: MexcTicker24h): number => {
+    const binVol = binanceVolMap.get(t.symbol) ?? 0;
+    const futVol = mexcFutMap.get(t.symbol)?.amount24Usd ?? 0;
+    return Math.max(t.quoteVolume, binVol, futVol * 0.5);
+  };
+
   const eligible: MexcTicker24h[] = [];
+  const adaptivePool: MexcTicker24h[] = [];
   const wildcardPool: MexcTicker24h[] = [];
   let filteredOutCount = 0;
 
@@ -216,13 +238,21 @@ export async function runScoutScan(
       filteredOutCount++;
       continue;
     }
-    if (t.quoteVolume >= minVol) {
+    const binVol = binanceVolMap.get(t.symbol) ?? 0;
+    const futVol = mexcFutMap.get(t.symbol)?.amount24Usd ?? 0;
+    const passesGlobalBridge =
+      t.quoteVolume >= GLOBAL_BRIDGE_MIN_MEXC_VOL &&
+      (binVol >= GLOBAL_BRIDGE_MIN_BINANCE_VOL || futVol >= GLOBAL_BRIDGE_MIN_FUTURES_VOL);
+
+    if (t.quoteVolume >= minVol || passesGlobalBridge) {
       eligible.push(t);
+    } else if (t.quoteVolume >= ADAPTIVE_FALLBACK_VOLUME_24H) {
+      adaptivePool.push(t);
     } else if (
       wildcardSlots > 0 &&
       t.quoteVolume >= WILDCARD_MIN_QUOTE_VOLUME_24H &&
-      Math.abs(t.priceChangePercent) >= 3 &&
-      Math.abs(t.priceChangePercent) <= 15
+      Math.abs(t.priceChangePercent) >= 2 &&
+      Math.abs(t.priceChangePercent) <= 18
     ) {
       wildcardPool.push(t);
     } else {
@@ -230,20 +260,42 @@ export async function runScoutScan(
     }
   }
 
-  // Stage 8.0 Dynamic Broad Universe:
-  // 1. Sort all $1.5M+ pairs by 24h liquidity (most liquid TOP 50 scanned in first ~3s)
-  const primaryUniverse = [...eligible]
-    .sort((a, b) => b.quoteVolume - a.quoteVolume)
+  // Stage 9.1 Adaptive Multi-Tier Broad Universe:
+  // 1. Sort Primary (MEXC >= minVol OR Global Blue-Chip Bridge) by global liquidity
+  let primaryUniverse = [...eligible]
+    .sort((a, b) => globalVolFor(b) - globalVolFor(a))
     .slice(0, maxPrimary);
+
+  // 2. Adaptive Bear/Holiday Floor: if primary < 140 coins, expand cleanly down to $150K MEXC Spot
+  const adaptiveTarget = Math.min(ADAPTIVE_MIN_PRIMARY_TARGET, maxPrimary);
+  if (!options?.minQuoteVolume && primaryUniverse.length < adaptiveTarget && adaptivePool.length > 0) {
+    const needed = adaptiveTarget - primaryUniverse.length;
+    const adaptiveAdds = [...adaptivePool]
+      .sort((a, b) => globalVolFor(b) - globalVolFor(a))
+      .slice(0, needed);
+    primaryUniverse = [...primaryUniverse, ...adaptiveAdds];
+  }
   const primarySet = new Set(primaryUniverse.map((t) => t.symbol));
 
-  // 2. Append up to 20 Wildcard emerging volume movers (ranked 281-500 with active momentum)
+  // Remaining adaptive coins with active momentum may fill wildcard slots
+  for (const t of adaptivePool) {
+    if (
+      wildcardSlots > 0 &&
+      !primarySet.has(t.symbol) &&
+      Math.abs(t.priceChangePercent) >= 2 &&
+      Math.abs(t.priceChangePercent) <= 18
+    ) {
+      wildcardPool.push(t);
+    }
+  }
+
+  // 3. Append up to 35 Wildcard emerging volume movers (protected downstream by Critic MEXC Depth Wall)
   const wildcards = wildcardPool
     .filter((t) => !primarySet.has(t.symbol))
     .sort(
       (a, b) =>
-        b.quoteVolume * Math.abs(b.priceChangePercent) -
-        a.quoteVolume * Math.abs(a.priceChangePercent)
+        Math.max(b.quoteVolume, globalVolFor(b) * 0.25) * Math.abs(b.priceChangePercent) -
+        Math.max(a.quoteVolume, globalVolFor(a) * 0.25) * Math.abs(a.priceChangePercent)
     )
     .slice(0, wildcardSlots);
   const wildcardSet = new Set(wildcards.map((t) => t.symbol));
@@ -256,8 +308,8 @@ export async function runScoutScan(
     SCOUT_CONCURRENCY,
     async (ticker): Promise<ScoutCandidate | null> => {
       try {
-        // Fetch 80 15m candles in a single lightweight call (reused by Technician with 0 extra API calls!)
-        const klines = await fetchMexcKlines(ticker.symbol, "15m", 80);
+        // Fetch 100 15m candles for accurate Wilder RSI/EMA50 convergence (reused by Technician with 0 extra calls!)
+        const klines = await fetchMexcKlines(ticker.symbol, "15m", 100);
         if (klines.length < 25) return null;
 
         scoutKlines15mCache.set(ticker.symbol, { klines, fetchedAt: Date.now() });
@@ -296,22 +348,38 @@ export async function runScoutScan(
         const ema21Falling = ema21 < ema21Prev3;
         const prevBar = closed[Math.max(0, lastIdx - 1)];
 
-        // Stage 1 Fast Technical Pre-filter (Pullback-Reclaim OR Clean Breakout)
+        const binVol = binanceVolMap.get(ticker.symbol) ?? 0;
+        const futVol = mexcFutMap.get(ticker.symbol)?.amount24Usd ?? 0;
+        const globalVol = Math.max(ticker.quoteVolume, binVol, futVol * 0.5);
+        const effectiveLiq = Math.max(ticker.quoteVolume, binVol * 0.5, futVol * 0.25);
+        const isTier1 = effectiveLiq >= 1_500_000;
+
+        const quickRsi = calcQuickRsi14(closes, 14);
+        const abs24h = Math.abs(ticker.priceChangePercent);
+
+        // Stage 9.1 Fast Technical Pre-filter: Precision Clean Breakout OR Legacy Pullback-Reclaim
         const bullRibbon = ema9 > ema21 && ema21 > ema50 && ema21Rising;
         const bearRibbon = ema9 < ema21 && ema21 < ema50 && ema21Falling;
+        const reqBoVol = isTier1 ? 1.8 : 2.0;
 
         const isLongBreakout15m =
           bullRibbon &&
           latest.close > resistance18 &&
           latest.close > latest.open &&
-          volumeSpikeRatio15m >= 1.5 &&
-          candleBodyAtrRatio >= 0.6;
+          volumeSpikeRatio15m >= reqBoVol &&
+          candleBodyAtrRatio >= 0.8 &&
+          quickRsi >= 52 &&
+          quickRsi <= 68 &&
+          abs24h <= 18;
         const isShortBreakdown15m =
           bearRibbon &&
           latest.close < support18 &&
           latest.close < latest.open &&
-          volumeSpikeRatio15m >= 1.5 &&
-          candleBodyAtrRatio >= 0.6;
+          volumeSpikeRatio15m >= reqBoVol &&
+          candleBodyAtrRatio >= 0.8 &&
+          quickRsi >= 32 &&
+          quickRsi <= 48 &&
+          abs24h <= 18;
 
         const recentDipLow = Math.min(latest.low, prevBar.low);
         const quickPullbackLong =
@@ -338,14 +406,12 @@ export async function runScoutScan(
             ? "SHORT"
             : null;
 
-        // Stage 9.0 Tiered Precision Pre-filter:
-        // - Tier-1 (>=$1.5M): BB(20, 1.70), ADX 1H/4H >= 15 (80.2% WR, +32% signals)
-        // - Tier-2 ($250K-$1.5M): stricter BB(20, 1.85), ADX 1H/4H >= 17, ATR <= 2.2%
-        const quickRsi = calcQuickRsi14(closes, 14);
-        const bbMultForTier = ticker.quoteVolume >= 1_500_000 ? 1.7 : 1.85;
+        // Stage 9.0/9.1 Tiered Precision Mean-Rev Pre-filter:
+        // - Tier-1 (>=$1.5M effective liquidity): BB(20, 1.70), ADX 1H/4H >= 15
+        // - Tier-2 (<$1.5M): stricter BB(20, 1.85), ADX 1H/4H >= 17, ATR <= 2.2%
+        const bbMultForTier = isTier1 ? 1.7 : 1.85;
         const bbCurr = calcQuickBb(closes, 20, bbMultForTier);
         const bbPrev = calcQuickBb(closes.slice(0, Math.max(1, closes.length - 1)), 20, bbMultForTier);
-        const abs24h = Math.abs(ticker.priceChangePercent);
 
         const quickMeanRevLong =
           bbCurr.lower > 0 &&
@@ -372,15 +438,16 @@ export async function runScoutScan(
             ? "SHORT"
             : null;
 
+        // Stage 9.1 Dual Precision Engine: MEAN_REV_TREND + PRECISION CLEAN_BREAKOUT
         const isPrecisionOnly = env.LIVE_STRATEGY_PROFILE === "PRECISION_80";
         const passesLong =
           (isPrecisionOnly
-            ? quickMeanRevLong
+            ? quickMeanRevLong || isLongBreakout15m
             : quickMeanRevLong || quickPullbackLong || isLongBreakout15m) &&
           dirFilter !== "SHORT";
         const passesShort =
           (isPrecisionOnly
-            ? quickMeanRevShort
+            ? quickMeanRevShort || isShortBreakdown15m
             : quickMeanRevShort || quickRallyShort || isShortBreakdown15m) &&
           dirFilter !== "LONG";
         const techPrefilterPassed = passesLong || passesShort;
@@ -405,7 +472,7 @@ export async function runScoutScan(
         if (isMeanRev15m) {
           breakoutPoints = 30;
         } else if (isBreakout15m) {
-          breakoutPoints = 28;
+          breakoutPoints = 29;
         } else if (dirChg >= 0.3 && dirChg <= 12) {
           breakoutPoints = 24;
         } else if (dirChg >= -2 && dirChg < 0.3) {
@@ -432,9 +499,9 @@ export async function runScoutScan(
         }
 
         const liqPoints =
-          ticker.quoteVolume >= minVol
-            ? clamp(10 + (Math.log10(ticker.quoteVolume) - 6.17) * 4.5, 10, 18)
-            : 6;
+          effectiveLiq >= minVol
+            ? clamp(10 + (Math.log10(Math.max(effectiveLiq, 100_000)) - 6.17) * 4.5, 10, 18)
+            : 8;
 
         const prefilterBonus = techPrefilterPassed ? 10 : 0;
         const scoutScore = Math.round(
@@ -447,9 +514,9 @@ export async function runScoutScan(
         } else if (quickMeanRevShort) {
           reasons.push(`15m Precision BB Mean-Rev (SHORT) | RSI ${Math.round(quickRsi)} | Hajm ${volumeSpikeRatio15m}x`);
         } else if (isLongBreakout15m) {
-          reasons.push(`15m Clean Breakout (LONG) | Hajm ${volumeSpikeRatio15m}x | Tana ${candleBodyAtrRatio}x ATR`);
+          reasons.push(`15m Precision Clean Breakout (LONG) | Hajm ${volumeSpikeRatio15m}x | Tana ${candleBodyAtrRatio}x ATR`);
         } else if (isShortBreakdown15m) {
-          reasons.push(`15m Clean Breakdown (SHORT) | Hajm ${volumeSpikeRatio15m}x | Tana ${candleBodyAtrRatio}x ATR`);
+          reasons.push(`15m Precision Clean Breakdown (SHORT) | Hajm ${volumeSpikeRatio15m}x | Tana ${candleBodyAtrRatio}x ATR`);
         } else if (quickPullbackLong) {
           reasons.push(`15m EMA9/21 Pullback-Reclaim (LONG)`);
         } else if (quickRallyShort) {
@@ -464,8 +531,14 @@ export async function runScoutScan(
         }
         if (ticker.quoteVolume >= minVol) {
           reasons.push(`Kuchli likvidlik ($${(ticker.quoteVolume / 1_000_000).toFixed(1)}M)`);
+        } else if (globalVol >= GLOBAL_BRIDGE_MIN_BINANCE_VOL) {
+          reasons.push(
+            `Global ko'prik likvidlik (MEXC $${Math.round(ticker.quoteVolume / 1000)}K | Global $${(globalVol / 1_000_000).toFixed(1)}M)`
+          );
+        } else if (!wildcardSet.has(ticker.symbol)) {
+          reasons.push(`Adaptiv likvid koin ($${Math.round(ticker.quoteVolume / 1000)}K)`);
         } else {
-          reasons.push(`Wildcard faol koin ($${(ticker.quoteVolume / 1_000_000).toFixed(2)}M)`);
+          reasons.push(`Wildcard faol koin ($${Math.round(ticker.quoteVolume / 1000)}K)`);
         }
 
         const isHealthySetup =
@@ -492,6 +565,7 @@ export async function runScoutScan(
           lastPrice: ticker.lastPrice,
           priceChange24hPct,
           quoteVolume24hUsd: Math.round(ticker.quoteVolume),
+          globalQuoteVolume24hUsd: Math.round(globalVol),
           volumeSpikeRatio15m,
           momentum15mPct,
           scoutScore,
@@ -524,7 +598,7 @@ export async function runScoutScan(
   const allEvaluated = evaluated.filter((c): c is ScoutCandidate => c !== null);
   const prefilterPassedCount = allEvaluated.filter((c) => c.techPrefilterPassed).length;
 
-  // Bubble real technical setups (Pullback/Rally/Breakout) to top, then sort by scoutScore
+  // Bubble real technical setups (Mean-Rev/Breakout/Pullback) to top, then sort by scoutScore
   const sorted = allEvaluated.sort((a, b) => {
     const aPass = a.techPrefilterPassed ? 1 : 0;
     const bPass = b.techPrefilterPassed ? 1 : 0;
@@ -538,7 +612,7 @@ export async function runScoutScan(
     activeMirror: getActiveMexcMirror(),
     totalUsdtPairs: usdtTickers.length,
     filteredOutCount,
-    liquidEligibleCount: eligible.length,
+    liquidEligibleCount: Math.max(eligible.length, primaryUniverse.length),
     deepScannedCount: allEvaluated.length,
     prefilterPassedCount,
     wildcardCount: wildcards.length,

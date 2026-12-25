@@ -160,6 +160,7 @@ app.get("/health", (_req, res) => {
     stage8_1: "stage-8.1-precision80-verified",
     stage8_2: "stage-8.2-smart-coin-radar",
     stage9_0: "stage-9.0-precision-spot1d-macro-intel",
+    stage9_1: "stage-9.1-allweather-dual-precision-funnel",
     strategyProfile: env.LIVE_STRATEGY_PROFILE,
     status: "ok",
     coinWatchCount: listWatchedCoins().length,

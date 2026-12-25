@@ -1,5 +1,9 @@
 import axios from "axios";
-import { fetchMexcKlines, fetchMexcOrderBook } from "../services/mexcClient.service";
+import {
+  fetchMexcKlines,
+  fetchMexcOrderBook,
+  getCachedMexcFuturesMap
+} from "../services/mexcClient.service";
 import { resilientHttpsAgent } from "../services/marketHealth.service";
 import { calcAdx14 } from "./technician.agent";
 
@@ -20,6 +24,8 @@ export interface MacroFlowResult {
   below4hEma50?: boolean;
   adx1h?: number;
   adx4h?: number;
+  h4DistFromEma50Pct?: number;
+  mexcDepthUsd?: number;
   bidDepthUsd: number;
   askDepthUsd: number;
   bidAskRatio: number;
@@ -51,6 +57,7 @@ interface BtcMacroSnapshot {
 let cachedBtcMacro: BtcMacroSnapshot | null = null;
 const fundingCache = new Map<string, { ratePct: number | null; ts: number }>();
 const oiCache = new Map<string, { oiUsd: number | null; change1hPct: number | null; ts: number }>();
+const mexcHoldVolHistory = new Map<string, Array<{ ts: number; holdVol: number }>>();
 
 function calcEma(values: number[], period: number): number {
   if (values.length === 0) return 0;
@@ -65,13 +72,19 @@ function calcEma(values: number[], period: number): number {
 async function detectTimeframeTrend(
   symbol: string,
   interval: "1h" | "4h"
-): Promise<{ regime: TrendRegime; aboveEma50: boolean; belowEma50: boolean; adx14: number }> {
+): Promise<{
+  regime: TrendRegime;
+  aboveEma50: boolean;
+  belowEma50: boolean;
+  adx14: number;
+  distFromEma50Pct: number;
+}> {
   try {
-    // Stage 8.0/8.1: fetch 120 candles for both 1h and 4h so EMA(50) & Wilder ADX(14) are fully warmed up
+    // Stage 8.0/9.1: fetch 120 candles for both 1h and 4h so EMA(50) & Wilder ADX(14) are fully warmed up
     const limit = 120;
     const klines = await fetchMexcKlines(symbol, interval, limit);
     if (klines.length < 10) {
-      return { regime: "NEUTRAL", aboveEma50: true, belowEma50: false, adx14: 20 };
+      return { regime: "NEUTRAL", aboveEma50: true, belowEma50: false, adx14: 20, distFromEma50Pct: 0 };
     }
     const closed = klines.slice(0, klines.length - 1);
     const closes = closed.map((k) => k.close);
@@ -82,85 +95,148 @@ async function detectTimeframeTrend(
     const aboveEma50 = closes.length >= 50 ? last > ema50 && ema21 >= ema50 * 0.995 : true;
     const belowEma50 = closes.length >= 50 ? last < ema50 && ema21 <= ema50 * 1.005 : false;
     const adx14 = calcAdx14(closed);
+    const distFromEma50Pct =
+      ema50 > 0 && Number.isFinite(last) ? Number((Math.abs((last - ema50) / ema50) * 100).toFixed(2)) : 0;
 
     if (ema9 > ema21 * 1.001 && last >= ema9 * 0.998) {
-      return { regime: "BULLISH", aboveEma50, belowEma50, adx14 };
+      return { regime: "BULLISH", aboveEma50, belowEma50, adx14, distFromEma50Pct };
     }
     if (ema9 < ema21 * 0.999 && last <= ema9 * 1.002) {
-      return { regime: "BEARISH", aboveEma50, belowEma50, adx14 };
+      return { regime: "BEARISH", aboveEma50, belowEma50, adx14, distFromEma50Pct };
     }
-    return { regime: "NEUTRAL", aboveEma50, belowEma50, adx14 };
+    return { regime: "NEUTRAL", aboveEma50, belowEma50, adx14, distFromEma50Pct };
   } catch {
-    return { regime: "NEUTRAL", aboveEma50: true, belowEma50: false, adx14: 20 };
+    return { regime: "NEUTRAL", aboveEma50: true, belowEma50: false, adx14: 20, distFromEma50Pct: 0 };
   }
 }
 
 async function fetchBinanceOrderBookDepth(
   symbol: string
 ): Promise<{ bidUsd: number; askUsd: number; bestBid: number; bestAsk: number } | null> {
-  try {
-    const res = await axios.get<{
-      bids?: Array<[string, string]>;
-      asks?: Array<[string, string]>;
-    }>(`https://api.binance.com/api/v3/depth?symbol=${encodeURIComponent(symbol)}&limit=20`, {
-      timeout: 4500,
-      httpsAgent: resilientHttpsAgent
-    });
-    const bids = res.data?.bids ?? [];
-    const asks = res.data?.asks ?? [];
-    if (bids.length === 0 || asks.length === 0) return null;
-    const bidUsd = bids.reduce((sum, [p, q]) => sum + Number(p) * Number(q), 0);
-    const askUsd = asks.reduce((sum, [p, q]) => sum + Number(p) * Number(q), 0);
-    const bestBid = Number(bids[0]?.[0] ?? 0);
-    const bestAsk = Number(asks[0]?.[0] ?? 0);
-    if (!Number.isFinite(bidUsd) || !Number.isFinite(askUsd)) return null;
-    return { bidUsd, askUsd, bestBid, bestAsk };
-  } catch {
-    return null;
+  // Stage 9.1: Try data-api.binance.vision FIRST (Render/US geo-block immune!), then api.binance.com
+  const hosts = ["https://data-api.binance.vision", "https://api.binance.com"];
+  for (const host of hosts) {
+    try {
+      const res = await axios.get<{
+        bids?: Array<[string, string]>;
+        asks?: Array<[string, string]>;
+      }>(`${host}/api/v3/depth?symbol=${encodeURIComponent(symbol)}&limit=20`, {
+        timeout: 4500,
+        httpsAgent: resilientHttpsAgent
+      });
+      const bids = res.data?.bids ?? [];
+      const asks = res.data?.asks ?? [];
+      if (bids.length === 0 || asks.length === 0) continue;
+      const bidUsd = bids.reduce((sum, [p, q]) => sum + Number(p) * Number(q), 0);
+      const askUsd = asks.reduce((sum, [p, q]) => sum + Number(p) * Number(q), 0);
+      const bestBid = Number(bids[0]?.[0] ?? 0);
+      const bestAsk = Number(asks[0]?.[0] ?? 0);
+      if (!Number.isFinite(bidUsd) || !Number.isFinite(askUsd)) continue;
+      return { bidUsd, askUsd, bestBid, bestAsk };
+    } catch {
+      // Try next mirror
+    }
   }
+  return null;
 }
 
 async function getFundingRatePct(symbol: string): Promise<number | null> {
+  const sym = symbol.toUpperCase().trim();
   const now = Date.now();
-  const hit = fundingCache.get(symbol);
+  const hit = fundingCache.get(sym);
   if (hit && now - hit.ts < 5 * 60 * 1000) {
     return hit.ratePct;
   }
+
+  // 1. Primary (US/Render safe, 0 extra per-coin API calls): Cached MEXC Futures Contract Ticker
+  try {
+    const futMap = await getCachedMexcFuturesMap();
+    const fut = futMap.get(sym);
+    if (fut && Number.isFinite(fut.fundingRate)) {
+      const ratePct = Number((fut.fundingRate * 100).toFixed(4));
+      fundingCache.set(sym, { ratePct, ts: now });
+      return ratePct;
+    }
+  } catch {
+    // Fall through
+  }
+
+  // 2. OKX Public Perpetual Swap Funding Rate (US/Render safe)
+  const base = sym.endsWith("USDT") ? sym.slice(0, -4) : sym;
+  try {
+    const res = await axios.get<{ code?: string; data?: Array<{ fundingRate?: string }> }>(
+      `https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(base)}-USDT-SWAP`,
+      { timeout: 3500, httpsAgent: resilientHttpsAgent }
+    );
+    const raw = Number(res.data?.data?.[0]?.fundingRate);
+    if (res.data?.code === "0" && Number.isFinite(raw)) {
+      const ratePct = Number((raw * 100).toFixed(4));
+      fundingCache.set(sym, { ratePct, ts: now });
+      return ratePct;
+    }
+  } catch {
+    // Fall through
+  }
+
+  // 3. Binance Futures fallback (non-US hosts)
   try {
     const res = await axios.get<{ lastFundingRate?: string }>(
-      `https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`,
+      `https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(sym)}`,
       { timeout: 3000, httpsAgent: resilientHttpsAgent }
     );
     const raw = Number(res.data?.lastFundingRate);
     const ratePct = Number.isFinite(raw) ? Number((raw * 100).toFixed(4)) : null;
-    fundingCache.set(symbol, { ratePct, ts: now });
+    fundingCache.set(sym, { ratePct, ts: now });
     return ratePct;
   } catch {
-    fundingCache.set(symbol, { ratePct: null, ts: now });
+    fundingCache.set(sym, { ratePct: null, ts: now });
     return null;
   }
 }
 
 /**
- * Stage 8.0: Futures Open Interest (OI) 1-hour delta via public endpoints (Binance primary + Bybit fallback).
+ * Stage 9.1: US/Render-Safe Futures Open Interest (OI) 1-hour delta
+ * Priority: OKX public OI history -> Binance Futures -> Bybit -> MEXC Futures rolling holdVol.
  */
 export async function getOpenInterestSnapshot(
   symbol: string
 ): Promise<{ oiUsd: number | null; change1hPct: number | null }> {
   const sym = symbol.toUpperCase().trim();
+  const base = sym.endsWith("USDT") ? sym.slice(0, -4) : sym;
   const now = Date.now();
   const hit = oiCache.get(sym);
   if (hit && now - hit.ts < 5 * 60 * 1000) {
     return { oiUsd: hit.oiUsd, change1hPct: hit.change1hPct };
   }
 
-  // 1. Binance Futures public openInterestHist
+  // 1. OKX Public 15m Open Interest History (US/Render safe, newest-first: [ts, oiContracts, oiCcy, oiUsd])
+  try {
+    const res = await axios.get<{ code?: string; data?: Array<[string, string, string, string]> }>(
+      `https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(base)}-USDT-SWAP&period=15m&limit=5`,
+      { timeout: 4500, httpsAgent: resilientHttpsAgent }
+    );
+    const rows = res.data?.code === "0" && Array.isArray(res.data.data) ? res.data.data : [];
+    if (rows.length >= 2) {
+      const latest = Number(rows[0]?.[3] || 0);
+      const oldest = Number(rows[rows.length - 1]?.[3] || 0);
+      if (Number.isFinite(oldest) && oldest > 0 && Number.isFinite(latest) && latest > 0) {
+        const change1hPct = Number((((latest - oldest) / oldest) * 100).toFixed(2));
+        const oiUsd = Math.round(latest);
+        oiCache.set(sym, { oiUsd, change1hPct, ts: now });
+        return { oiUsd, change1hPct };
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 2. Binance Futures public openInterestHist
   try {
     const res = await axios.get<
       Array<{ sumOpenInterest?: string; sumOpenInterestValue?: string; timestamp?: number }>
     >(
       `https://fapi.binance.com/futures/data/openInterestHist?symbol=${encodeURIComponent(sym)}&period=15m&limit=5`,
-      { timeout: 4500, httpsAgent: resilientHttpsAgent }
+      { timeout: 4000, httpsAgent: resilientHttpsAgent }
     );
     const rows = Array.isArray(res.data) ? res.data : [];
     if (rows.length >= 2) {
@@ -174,16 +250,16 @@ export async function getOpenInterestSnapshot(
       }
     }
   } catch {
-    // Fallback to Bybit below
+    // Fallback below
   }
 
-  // 2. Bybit v5 Linear public open-interest fallback (newest-first list)
+  // 3. Bybit v5 Linear public open-interest fallback
   try {
     const res = await axios.get<{
       result?: { list?: Array<{ openInterest?: string; timestamp?: string }> };
     }>(
       `https://api.bybit.com/v5/market/open-interest?category=linear&symbol=${encodeURIComponent(sym)}&intervalTime=15min&limit=5`,
-      { timeout: 4500, httpsAgent: resilientHttpsAgent }
+      { timeout: 4000, httpsAgent: resilientHttpsAgent }
     );
     const rows = res.data?.result?.list ?? [];
     if (rows.length >= 2) {
@@ -197,7 +273,32 @@ export async function getOpenInterestSnapshot(
       }
     }
   } catch {
-    // Graceful degradation for symbols not on Binance/Bybit Futures
+    // Fallback below
+  }
+
+  // 4. MEXC Futures rolling holdVol tracker (works for MEXC-exclusive futures coins)
+  try {
+    const futMap = await getCachedMexcFuturesMap();
+    const fut = futMap.get(sym);
+    if (fut && fut.holdVol > 0) {
+      const hist = (mexcHoldVolHistory.get(sym) ?? []).filter((x) => now - x.ts <= 90 * 60 * 1000);
+      hist.push({ ts: now, holdVol: fut.holdVol });
+      mexcHoldVolHistory.set(sym, hist);
+      if (mexcHoldVolHistory.size > 300) {
+        const firstKey = mexcHoldVolHistory.keys().next().value;
+        if (firstKey) mexcHoldVolHistory.delete(firstKey);
+      }
+      const anchor = hist.find((x) => now - x.ts >= 30 * 60 * 1000);
+      const change1hPct =
+        anchor && anchor.holdVol > 0
+          ? Number((((fut.holdVol - anchor.holdVol) / anchor.holdVol) * 100).toFixed(2))
+          : null;
+      const oiUsd = fut.lastPrice > 0 ? Math.round(fut.holdVol * fut.lastPrice) : null;
+      oiCache.set(sym, { oiUsd, change1hPct, ts: now });
+      return { oiUsd, change1hPct };
+    }
+  } catch {
+    // Graceful degradation
   }
 
   oiCache.set(sym, { oiUsd: null, change1hPct: null, ts: now });
@@ -271,10 +372,12 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
   const below4hEma50 = trend4hInfo.belowEma50;
   const adx1h = trend1hInfo.adx14;
   const adx4h = trend4hInfo.adx14;
+  const h4DistFromEma50Pct = trend4hInfo.distFromEma50Pct;
   const btcChange1hPct = btcMacro.change1hPct;
 
   const mexcBidUsd = book ? book.bids.reduce((sum, [p, q]) => sum + p * q, 0) : 0;
   const mexcAskUsd = book ? book.asks.reduce((sum, [p, q]) => sum + p * q, 0) : 0;
+  const mexcDepthUsd = Math.round(mexcBidUsd + mexcAskUsd);
 
   const exchanges: string[] = [];
   if (book && (mexcBidUsd > 0 || mexcAskUsd > 0)) exchanges.push("MEXC");
@@ -357,6 +460,8 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
     below4hEma50,
     adx1h,
     adx4h,
+    h4DistFromEma50Pct,
+    mexcDepthUsd,
     bidDepthUsd,
     askDepthUsd,
     bidAskRatio,

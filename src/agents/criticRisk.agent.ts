@@ -1,6 +1,7 @@
 import { ScoutCandidate } from "./scout.agent";
 import {
   PRECISION_80_CONFIG,
+  PRECISION_BREAKOUT_CONFIG,
   SignalDirection,
   TechnicalAnalysisResult,
   TradeMode
@@ -84,10 +85,38 @@ export function runCriticRiskAgent(
         ? macro.fundingRate.fundingRatePct
         : null;
 
+  // Stage 9.1 Tiered Effective Liquidity + Real MEXC Order-Book Liquidity Wall:
+  // Blue-chips via Global Bridge ($50K-$500K MEXC Spot, $5M+ Binance/Futures) pass cleanly with $50K-$900K MEXC book depth,
+  // while wash-traded micro-cap junk ($300-$2K real book depth) is strictly blocked!
+  const effectiveLiquidityUsd = Math.max(
+    scout.quoteVolume24hUsd,
+    (scout.globalQuoteVolume24hUsd ?? 0) * 0.5
+  );
+  const isTier1Liquid = effectiveLiquidityUsd >= PRECISION_80_CONFIG.midcapLiquidityFloorUsd;
+
+  const applyMexcDepthLiquidityWall = (): void => {
+    if (scout.quoteVolume24hUsd < PRECISION_80_CONFIG.midcapLiquidityFloorUsd) {
+      if (
+        typeof macro.mexcDepthUsd === "number" &&
+        macro.mexcDepthUsd > 0 &&
+        macro.mexcDepthUsd < 10_000
+      ) {
+        rejectReasons.push(
+          `MEXC order-book likvidligi juda past ($${Math.round(macro.mexcDepthUsd).toLocaleString("en-US")} < $10,000) — yupqa/soxta kitob bloklandi`
+        );
+      }
+      if (macro.spreadPct > 0.28) {
+        rejectReasons.push(
+          `Mid-cap spread juda keng (${macro.spreadPct}% > 0.28%) — sirpanish xavfi`
+        );
+      }
+    }
+  };
+
   // =========================================================================
-  // BRANCH 0: STAGE 8.1 VERIFIED PRECISION MEAN-REVERSION-IN-TREND (81.7% WR)
-  // 90-Day Real Market Walk-Forward Proven (29 coins, 0.25% friction, SL-first):
-  // BB(20, 1.85) + 15m Reversal Candle + Strict 1H/4H Trend & EMA50 + ADX>=18 + BTC EMA50 Guard
+  // BRANCH 0: STAGE 9.0/9.1 VERIFIED PRECISION MEAN-REVERSION-IN-TREND
+  // 180-Day Bull/Bear Walk-Forward Proven (0.25% friction, SL-first):
+  // BB(20, 1.70/1.85) + 15m Reversal Candle + Strict 1H/4H Trend & EMA50 + 4H Sep>=4% + BTC EMA50 Guard
   // =========================================================================
   if (
     (tech.isMeanRevTrend || tech.setupType === "MEAN_REV_TREND") &&
@@ -96,8 +125,6 @@ export function runCriticRiskAgent(
     const isShort = tech.direction === "SHORT";
     const oiChange1h =
       typeof macro.openInterestChange1hPct === "number" ? macro.openInterestChange1hPct : null;
-    const isTier1Liquid =
-      scout.quoteVolume24hUsd >= PRECISION_80_CONFIG.midcapLiquidityFloorUsd;
     const reqAdx1h = isTier1Liquid
       ? PRECISION_80_CONFIG.minAdx1h
       : PRECISION_80_CONFIG.midcapMinAdx1h;
@@ -107,6 +134,8 @@ export function runCriticRiskAgent(
     const reqMaxAtrPct = isTier1Liquid
       ? PRECISION_80_CONFIG.maxAtrPct
       : PRECISION_80_CONFIG.midcapMaxAtrPct;
+
+    applyMexcDepthLiquidityWall();
 
     if (tech.riskRewardRatio < 1.25) {
       rejectReasons.push(`Precision-80 R:R past (1:${tech.riskRewardRatio} < 1:1.25)`);
@@ -124,6 +153,14 @@ export function runCriticRiskAgent(
     if (typeof macro.adx4h === "number" && macro.adx4h < reqAdx4h) {
       rejectReasons.push(
         `4H trend kuchi past (4H ADX ${macro.adx4h} < ${reqAdx4h})`
+      );
+    }
+    if (
+      typeof macro.h4DistFromEma50Pct === "number" &&
+      macro.h4DistFromEma50Pct < PRECISION_80_CONFIG.minH4DistFromEma50Pct
+    ) {
+      rejectReasons.push(
+        `4H trend EMA50 atrofida yonlama/chop (${macro.h4DistFromEma50Pct}% < ${PRECISION_80_CONFIG.minH4DistFromEma50Pct}%)`
       );
     }
     if (scout.volumeSpikeRatio15m < PRECISION_80_CONFIG.minVolSpike15m) {
@@ -328,27 +365,35 @@ export function runCriticRiskAgent(
   }
 
   // =========================================================================
-  // BRANCH A: STAGE 6.2/8.0 STRICT 1x SHORT (ANTI-SQUEEZE) EVALUATION
+  // BRANCH A: STAGE 6.2/8.0/9.1 STRICT 1x SHORT (PRECISION BREAKDOWN & RALLY)
   // =========================================================================
   if (tech.direction === "SHORT") {
-    const isBreakoutShort = Boolean(tech.isCleanBreakout);
+    const isBreakoutShort = Boolean(tech.isCleanBreakout || tech.setupType === "CLEAN_BREAKOUT");
     const strategyType: SignalStrategyType = isBreakoutShort ? "CLEAN_BREAKOUT" : "RALLY_REJECTION";
     const oiChange1h =
       typeof macro.openInterestChange1hPct === "number" ? macro.openInterestChange1hPct : null;
 
-    if (tech.riskRewardRatio < 2.0) {
-      rejectReasons.push(`Risk/Foyda nisbati past (1:${tech.riskRewardRatio} < 1:2.0)`);
+    applyMexcDepthLiquidityWall();
+
+    const minShortRr = isBreakoutShort ? 1.3 : 2.0;
+    if (tech.riskRewardRatio < minShortRr) {
+      rejectReasons.push(`Risk/Foyda nisbati past (1:${tech.riskRewardRatio} < 1:${minShortRr.toFixed(1)})`);
     }
-    const minShortRsi = isBreakoutShort ? 32 : 40;
-    if (tech.rsi14 < minShortRsi || tech.rsi14 > 58) {
+    const minShortRsi = isBreakoutShort ? PRECISION_BREAKOUT_CONFIG.shortRsiMin : 40;
+    const maxShortRsi = isBreakoutShort ? PRECISION_BREAKOUT_CONFIG.shortRsiMax : 58;
+    if (tech.rsi14 < minShortRsi || tech.rsi14 > maxShortRsi) {
       rejectReasons.push(
-        `SHORT uchun RSI xavfli zonada (${tech.rsi14}, talab: ${minShortRsi}–58 — tubdan sotish taqiqlangan)`
+        `SHORT uchun RSI xavfli zonada (${tech.rsi14}, talab: ${minShortRsi}–${maxShortRsi} — tubdan sotish taqiqlangan)`
       );
     }
     if (typeof tech.adx14 === "number" && tech.adx14 < 20) {
       rejectReasons.push("Bozor yonlama/tinch (ADX < 20) — sovuqqon kutish rejimi");
     }
-    const minShortVol = isBreakoutShort ? 1.5 : 1.0;
+    const minShortVol = isBreakoutShort
+      ? isTier1Liquid
+        ? PRECISION_BREAKOUT_CONFIG.minVolSpike15m
+        : PRECISION_BREAKOUT_CONFIG.midcapMinVolSpike15m
+      : 1.0;
     if (scout.volumeSpikeRatio15m < minShortVol) {
       rejectReasons.push(
         `15m savdo hajmi past (${scout.volumeSpikeRatio15m}x < ${minShortVol.toFixed(1)}x) — bo'sh likvidlikda SHORT bloklandi`
@@ -361,13 +406,53 @@ export function runCriticRiskAgent(
     if (newsShield.active) {
       rejectReasons.push(newsShield.reason || "Faol USD Macro News Shield — kirish to'xtatildi");
     }
-    if (macro.trend1h === "BULLISH" || macro.trend4h === "BULLISH") {
+
+    if (isBreakoutShort) {
+      const reqBoAdx1h = isTier1Liquid
+        ? PRECISION_BREAKOUT_CONFIG.minAdx1h
+        : PRECISION_BREAKOUT_CONFIG.midcapMinAdx1h;
+      const reqBoAdx4h = isTier1Liquid
+        ? PRECISION_BREAKOUT_CONFIG.minAdx4h
+        : PRECISION_BREAKOUT_CONFIG.midcapMinAdx4h;
+      if (typeof macro.adx1h === "number" && macro.adx1h < reqBoAdx1h) {
+        rejectReasons.push(`1H trend kuchi past (1H ADX ${macro.adx1h} < ${reqBoAdx1h})`);
+      }
+      if (typeof macro.adx4h === "number" && macro.adx4h < reqBoAdx4h) {
+        rejectReasons.push(`4H trend kuchi past (4H ADX ${macro.adx4h} < ${reqBoAdx4h})`);
+      }
+      if (
+        typeof macro.h4DistFromEma50Pct === "number" &&
+        macro.h4DistFromEma50Pct < PRECISION_BREAKOUT_CONFIG.minH4DistFromEma50Pct
+      ) {
+        rejectReasons.push(
+          `4H trend EMA50 atrofida yonlama/chop (${macro.h4DistFromEma50Pct}% < ${PRECISION_BREAKOUT_CONFIG.minH4DistFromEma50Pct}%)`
+        );
+      }
+      if (macro.trend1h !== "BEARISH" || macro.trend4h !== "BEARISH") {
+        rejectReasons.push(
+          `Precision Breakdown uchun Strict 1H/4H BEARISH talab qilinadi (hozir 1H: ${macro.trend1h ?? "—"}, 4H: ${macro.trend4h ?? "—"})`
+        );
+      }
+      if (macro.below1hEma50 === false || macro.above1hEma50 === true) {
+        rejectReasons.push("Narx 1H EMA50 dan pastda emas — Precision SHORT bloklandi");
+      }
+      if (macro.below4hEma50 === false || macro.above4hEma50 === true) {
+        rejectReasons.push("Narx 4H EMA50 dan pastda emas — Precision SHORT bloklandi");
+      }
+      if (macro.btcAbove1hEma50 === true && macro.btcAbove4hEma50 === true) {
+        rejectReasons.push("BTC EMA50 Guard: BTC 1H va 4H EMA50 dan yuqorida — SHORT bloklandi");
+      }
+    } else if (macro.trend1h === "BULLISH" || macro.trend4h === "BULLISH") {
       rejectReasons.push(
         `Katta timeframe o'suvchi (1H: ${macro.trend1h ?? "—"}, 4H: ${macro.trend4h ?? "—"}) — o'suvchi trendga qarshi SHORT taqiqlangan`
       );
     }
-    if (macro.btcChange1hPct >= 0.6) {
-      rejectReasons.push(`BTC 1s kuchli o'smoqda (+${macro.btcChange1hPct}% >= +0.6%) — altcoin SHORT to'xtatildi`);
+
+    const btcShortBlockPct = isBreakoutShort ? 0.4 : 0.6;
+    if (macro.btcChange1hPct >= btcShortBlockPct) {
+      rejectReasons.push(
+        `BTC 1s kuchli o'smoqda (+${macro.btcChange1hPct}% >= +${btcShortBlockPct}%) — altcoin SHORT to'xtatildi`
+      );
     }
     if (macro.btcTrend1h === "BULLISH" && macro.btcTrend4h === "BULLISH") {
       rejectReasons.push("BTC 1H va 4H trendlari ikkalasi ham BULLISH — short squeeze himoyasi faol");
@@ -390,12 +475,13 @@ export function runCriticRiskAgent(
           ? Number((((tech.ema21 - tech.entryPrice) / tech.ema21) * 100).toFixed(2))
           : 0;
 
-    if (scout.priceChange24hPct < -20) {
+    const maxShort24hDrop = isBreakoutShort ? PRECISION_BREAKOUT_CONFIG.max24hChangeAbsPct : 20;
+    if (scout.priceChange24hPct < -maxShort24hDrop) {
       rejectReasons.push(
-        `Kechki vahima tushishini quvish (24s ${scout.priceChange24hPct}%) — keskin sakrash xavfi`
+        `Kechki vahima tushishini quvish (24s ${scout.priceChange24hPct}% < -${maxShort24hDrop}%) — keskin sakrash xavfi`
       );
     }
-    const maxShortStretch = isBreakoutShort ? 3.0 : 2.5;
+    const maxShortStretch = isBreakoutShort ? PRECISION_BREAKOUT_CONFIG.maxStretchFromEma21Pct : 2.5;
     if (stretchBelowEma21Pct > maxShortStretch) {
       rejectReasons.push(
         `Narx EMA21 dan -${stretchBelowEma21Pct.toFixed(1)}% cho'zilgan (>${maxShortStretch}%) — tepaga qaytish kutiladi`
@@ -420,8 +506,15 @@ export function runCriticRiskAgent(
     if (macro.spreadPct > 0.35) {
       rejectReasons.push(`Order book spread juda keng (${macro.spreadPct}% > 0.35%)`);
     }
-    if (typeof tech.atrPct === "number" && tech.atrPct > 3.2) {
-      rejectReasons.push(`Haddan tashqari 15m volatillik (ATR ${tech.atrPct}% > 3.2%) — whipsaw riski`);
+    const maxShortAtr = isBreakoutShort
+      ? isTier1Liquid
+        ? PRECISION_BREAKOUT_CONFIG.maxAtrPct
+        : PRECISION_BREAKOUT_CONFIG.midcapMaxAtrPct
+      : 3.2;
+    if (typeof tech.atrPct === "number" && tech.atrPct > maxShortAtr) {
+      rejectReasons.push(
+        `Haddan tashqari 15m volatillik (ATR ${tech.atrPct}% > ${maxShortAtr}%) — whipsaw riski`
+      );
     }
     if (orderFlow && !orderFlow.degraded) {
       if (orderFlow.isSpoofingDetected) {
@@ -523,12 +616,13 @@ export function runCriticRiskAgent(
     };
     const suggestedSizeMultiplier = computeConvictionSizeMultiplier(starCount);
 
-    const tradeMode: TradeMode =
-      macro.trend1h === "BEARISH" &&
-      macro.trend4h === "BEARISH" &&
-      macro.btcTrend4h !== "BULLISH" &&
-      macro.above4hEma50 === false &&
-      longTermStars.count >= 4
+    const tradeMode: TradeMode = isBreakoutShort
+      ? "INTRADAY"
+      : macro.trend1h === "BEARISH" &&
+          macro.trend4h === "BEARISH" &&
+          macro.btcTrend4h !== "BULLISH" &&
+          macro.above4hEma50 === false &&
+          longTermStars.count >= 4
         ? "SWING"
         : "INTRADAY";
 
@@ -541,11 +635,17 @@ export function runCriticRiskAgent(
     const verdict: "APPROVE" | "REJECT" = rejectReasons.length === 0 ? "APPROVE" : "REJECT";
     const reasons =
       verdict === "APPROVE"
-        ? [
-            `SHORT (1x) R:R 1:${tech.riskRewardRatio} (${tradeMode}) | Tavsiya hajm: ${suggestedSizeMultiplier.toFixed(1)}x`,
-            `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag}${tech.isRallyRejection ? " | Rally-Rejection ✅" : ""}`,
-            `1H/4H: ${macro.trend1h ?? macro.regime}/${macro.trend4h ?? macro.regime} | BTC: ${macro.btcChange1hPct >= 0 ? "+" : ""}${macro.btcChange1hPct}%${orderFlowTag}`
-          ]
+        ? isBreakoutShort
+          ? [
+              `Precision Clean Breakdown (SHORT 1x) | TP1 65% @ 0.65R → BE+ | TP2 35% @ 1.6R | Hajm: ${suggestedSizeMultiplier.toFixed(1)}x`,
+              `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag} | Vol ${scout.volumeSpikeRatio15m}x`,
+              `1H/4H: ${macro.trend1h ?? macro.regime}/${macro.trend4h ?? macro.regime} (EMA50 ✅) | BTC: ${macro.btcChange1hPct >= 0 ? "+" : ""}${macro.btcChange1hPct}%${orderFlowTag}`
+            ]
+          : [
+              `SHORT (1x) R:R 1:${tech.riskRewardRatio} (${tradeMode}) | Tavsiya hajm: ${suggestedSizeMultiplier.toFixed(1)}x`,
+              `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag}${tech.isRallyRejection ? " | Rally-Rejection ✅" : ""}`,
+              `1H/4H: ${macro.trend1h ?? macro.regime}/${macro.trend4h ?? macro.regime} | BTC: ${macro.btcChange1hPct >= 0 ? "+" : ""}${macro.btcChange1hPct}%${orderFlowTag}`
+            ]
         : rejectReasons;
 
     return {
@@ -564,17 +664,21 @@ export function runCriticRiskAgent(
   }
 
   // =========================================================================
-  // BRANCH B: STAGE 6.1/6.2/8.0 PRECISION LONG EVALUATION (Pullback OR Breakout)
+  // BRANCH B: STAGE 6.1/6.2/8.0/9.1 PRECISION LONG (BREAKOUT OR PULLBACK)
   // =========================================================================
-  const isBreakoutLong = Boolean(tech.isCleanBreakout);
+  const isBreakoutLong = Boolean(tech.isCleanBreakout || tech.setupType === "CLEAN_BREAKOUT");
   const longStrategyType: SignalStrategyType = isBreakoutLong ? "CLEAN_BREAKOUT" : "PULLBACK_RECLAIM";
   const longOiChange1h =
     typeof macro.openInterestChange1hPct === "number" ? macro.openInterestChange1hPct : null;
+
+  applyMexcDepthLiquidityWall();
+
   if (tech.direction !== "LONG") {
     rejectReasons.push("Technician Agent aniq LONG yoki 1x SHORT tuzilmasini tasdiqlamadi");
   }
-  if (tech.riskRewardRatio < 2.0) {
-    rejectReasons.push(`Risk/Foyda nisbati past (1:${tech.riskRewardRatio} < 1:2.0)`);
+  const minLongRr = isBreakoutLong ? 1.3 : 2.0;
+  if (tech.riskRewardRatio < minLongRr) {
+    rejectReasons.push(`Risk/Foyda nisbati past (1:${tech.riskRewardRatio} < 1:${minLongRr.toFixed(1)})`);
   }
 
   // (1b) Stage 6.1 ADX(14) Chop / Flat-Market Gate ("Cash is a position")
@@ -593,16 +697,54 @@ export function runCriticRiskAgent(
     rejectReasons.push(newsShield.reason || "Faol USD Macro News Shield — kirish to'xtatildi");
   }
 
-  // (4) Strict Higher-Timeframe Alignment (block ANY bearish 1H or 4H to prevent dead-cat bounces)
-  if (macro.trend1h === "BEARISH" || macro.trend4h === "BEARISH") {
+  // (4) Strict Higher-Timeframe Alignment
+  if (isBreakoutLong) {
+    const reqBoAdx1h = isTier1Liquid
+      ? PRECISION_BREAKOUT_CONFIG.minAdx1h
+      : PRECISION_BREAKOUT_CONFIG.midcapMinAdx1h;
+    const reqBoAdx4h = isTier1Liquid
+      ? PRECISION_BREAKOUT_CONFIG.minAdx4h
+      : PRECISION_BREAKOUT_CONFIG.midcapMinAdx4h;
+    if (typeof macro.adx1h === "number" && macro.adx1h < reqBoAdx1h) {
+      rejectReasons.push(`1H trend kuchi past (1H ADX ${macro.adx1h} < ${reqBoAdx1h})`);
+    }
+    if (typeof macro.adx4h === "number" && macro.adx4h < reqBoAdx4h) {
+      rejectReasons.push(`4H trend kuchi past (4H ADX ${macro.adx4h} < ${reqBoAdx4h})`);
+    }
+    if (
+      typeof macro.h4DistFromEma50Pct === "number" &&
+      macro.h4DistFromEma50Pct < PRECISION_BREAKOUT_CONFIG.minH4DistFromEma50Pct
+    ) {
+      rejectReasons.push(
+        `4H trend EMA50 atrofida yonlama/chop (${macro.h4DistFromEma50Pct}% < ${PRECISION_BREAKOUT_CONFIG.minH4DistFromEma50Pct}%)`
+      );
+    }
+    if (macro.trend1h !== "BULLISH" || macro.trend4h !== "BULLISH") {
+      rejectReasons.push(
+        `Precision Breakout uchun Strict 1H/4H BULLISH talab qilinadi (hozir 1H: ${macro.trend1h ?? "—"}, 4H: ${macro.trend4h ?? "—"})`
+      );
+    }
+    if (macro.above1hEma50 === false) {
+      rejectReasons.push("Narx 1H EMA50 dan yuqorida emas — Precision LONG bloklandi");
+    }
+    if (macro.above4hEma50 === false) {
+      rejectReasons.push("Narx 4H EMA50 dan yuqorida emas — Precision LONG bloklandi");
+    }
+    if (macro.btcBelow1hEma50 === true && macro.btcBelow4hEma50 === true) {
+      rejectReasons.push("BTC EMA50 Guard: BTC 1H va 4H EMA50 dan pastda — LONG bloklandi");
+    }
+  } else if (macro.trend1h === "BEARISH" || macro.trend4h === "BEARISH") {
     rejectReasons.push(
       `Katta timeframe qarshi (1H: ${macro.trend1h ?? "—"}, 4H: ${macro.trend4h ?? "—"}) — pasayuvchi trendda LONG taqiqlangan`
     );
   }
 
   // (5) BTC Macro Regime Shield + Stage 6.0 BTC 4H Bearish Relative-Strength Rule
-  if (macro.btcChange1hPct <= -0.6) {
-    rejectReasons.push(`BTC 1s bosim ostida (${macro.btcChange1hPct}% <= -0.6%) — altcoin LONG to'xtatildi`);
+  const btcLongBlockPct = isBreakoutLong ? -0.4 : -0.6;
+  if (macro.btcChange1hPct <= btcLongBlockPct) {
+    rejectReasons.push(
+      `BTC 1s bosim ostida (${macro.btcChange1hPct}% <= ${btcLongBlockPct}%) — altcoin LONG to'xtatildi`
+    );
   }
   if (macro.btcTrend1h === "BEARISH" && macro.btcTrend4h === "BEARISH") {
     rejectReasons.push("BTC 1H va 4H trendlari ikkalasi ham BEARISH — makro himoya faol");
@@ -613,7 +755,7 @@ export function runCriticRiskAgent(
     );
   }
 
-  // (6) Stage 6.0 Precision Entry Discipline (7-day replay proven RSI 42-60 + Vol >= 1.0x + Pullback-Reclaim)
+  // (6) Stage 6.0/9.1 Precision Entry Discipline
   const stretchAboveEma21Pct =
     typeof tech.stretchAboveEma21Pct === "number"
       ? tech.stretchAboveEma21Pct
@@ -621,22 +763,30 @@ export function runCriticRiskAgent(
         ? Number((((tech.entryPrice - tech.ema21) / tech.ema21) * 100).toFixed(2))
         : 0;
 
-  if (scout.priceChange24hPct > 20 || (scout.priceChange24hPct > 28 && tech.rsi14 > 72)) {
+  const maxLong24hGain = isBreakoutLong ? PRECISION_BREAKOUT_CONFIG.max24hChangeAbsPct : 20;
+  if (scout.priceChange24hPct > maxLong24hGain || (scout.priceChange24hPct > 28 && tech.rsi14 > 72)) {
     rejectReasons.push(
-      `Kechki FOMO quvish (24s +${scout.priceChange24hPct}%, RSI ${tech.rsi14}) — rad etildi`
+      `Kechki FOMO quvish (24s +${scout.priceChange24hPct}% > +${maxLong24hGain}%, RSI ${tech.rsi14}) — rad etildi`
     );
   }
-  const maxLongRsi = isBreakoutLong ? 68 : 60;
-  if (tech.rsi14 > maxLongRsi || tech.rsi14 < 42) {
-    rejectReasons.push(`RSI aniq kirish zonasidan tashqarida (${tech.rsi14}, talab: 42–${maxLongRsi})`);
+  const minLongRsi = isBreakoutLong ? PRECISION_BREAKOUT_CONFIG.longRsiMin : 42;
+  const maxLongRsi = isBreakoutLong ? PRECISION_BREAKOUT_CONFIG.longRsiMax : 60;
+  if (tech.rsi14 > maxLongRsi || tech.rsi14 < minLongRsi) {
+    rejectReasons.push(
+      `RSI aniq kirish zonasidan tashqarida (${tech.rsi14}, talab: ${minLongRsi}–${maxLongRsi})`
+    );
   }
-  const minLongVol = isBreakoutLong ? 1.5 : 1.0;
+  const minLongVol = isBreakoutLong
+    ? isTier1Liquid
+      ? PRECISION_BREAKOUT_CONFIG.minVolSpike15m
+      : PRECISION_BREAKOUT_CONFIG.midcapMinVolSpike15m
+    : 1.0;
   if (scout.volumeSpikeRatio15m < minLongVol) {
     rejectReasons.push(
       `15m savdo hajmi past (${scout.volumeSpikeRatio15m}x < ${minLongVol.toFixed(1)}x) — bo'sh likvidlikda kirish bloklandi`
     );
   }
-  const maxLongStretch = isBreakoutLong ? 3.0 : 2.5;
+  const maxLongStretch = isBreakoutLong ? PRECISION_BREAKOUT_CONFIG.maxStretchFromEma21Pct : 2.5;
   if (stretchAboveEma21Pct > maxLongStretch) {
     rejectReasons.push(
       `Narx EMA21 dan +${stretchAboveEma21Pct.toFixed(1)}% cho'zilgan (>${maxLongStretch}%) — pullback kutiladi`
@@ -653,8 +803,15 @@ export function runCriticRiskAgent(
   if (macro.spreadPct > 0.35) {
     rejectReasons.push(`Order book spread juda keng (${macro.spreadPct}% > 0.35%)`);
   }
-  if (typeof tech.atrPct === "number" && tech.atrPct > 3.2) {
-    rejectReasons.push(`Haddan tashqari 15m volatillik (ATR ${tech.atrPct}% > 3.2%) — whipsaw riski`);
+  const maxLongAtr = isBreakoutLong
+    ? isTier1Liquid
+      ? PRECISION_BREAKOUT_CONFIG.maxAtrPct
+      : PRECISION_BREAKOUT_CONFIG.midcapMaxAtrPct
+    : 3.2;
+  if (typeof tech.atrPct === "number" && tech.atrPct > maxLongAtr) {
+    rejectReasons.push(
+      `Haddan tashqari 15m volatillik (ATR ${tech.atrPct}% > ${maxLongAtr}%) — whipsaw riski`
+    );
   }
 
   // (8) Stage 6.0 Institutional Order-Flow Hard Gate (Anti-Spoofing + Taker CVD + Weighted OBI)
@@ -769,13 +926,14 @@ export function runCriticRiskAgent(
   };
   const suggestedSizeMultiplier = computeConvictionSizeMultiplier(starCount);
 
-  // Hybrid Trade Mode classification: SWING requires non-bearish BTC 4H & coin above 4H EMA50
-  const tradeMode: TradeMode =
-    macro.trend1h === "BULLISH" &&
-    macro.trend4h === "BULLISH" &&
-    macro.btcTrend4h !== "BEARISH" &&
-    macro.above4hEma50 !== false &&
-    longTermStars.count >= 4
+  // Hybrid Trade Mode classification: Precision Breakout uses INTRADAY (72h max hold, BE+ exit)
+  const tradeMode: TradeMode = isBreakoutLong
+    ? "INTRADAY"
+    : macro.trend1h === "BULLISH" &&
+        macro.trend4h === "BULLISH" &&
+        macro.btcTrend4h !== "BEARISH" &&
+        macro.above4hEma50 !== false &&
+        longTermStars.count >= 4
       ? "SWING"
       : "INTRADAY";
 
@@ -788,11 +946,17 @@ export function runCriticRiskAgent(
   const verdict: "APPROVE" | "REJECT" = rejectReasons.length === 0 ? "APPROVE" : "REJECT";
   const reasons =
     verdict === "APPROVE"
-      ? [
-          `R:R 1:${tech.riskRewardRatio} talabga mos (${tradeMode}) | Tavsiya hajm: ${suggestedSizeMultiplier.toFixed(1)}x`,
-          `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag}${tech.isPullbackReclaim ? " | Pullback-Reclaim ✅" : ""}`,
-          `1H/4H: ${macro.trend1h ?? macro.regime}/${macro.trend4h ?? macro.regime} | BTC: ${macro.btcChange1hPct >= 0 ? "+" : ""}${macro.btcChange1hPct}%${orderFlowTag}`
-        ]
+      ? isBreakoutLong
+        ? [
+            `Precision Clean Breakout (LONG) | TP1 65% @ 0.65R → BE+ | TP2 35% @ 1.6R | Hajm: ${suggestedSizeMultiplier.toFixed(1)}x`,
+            `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag} | Vol ${scout.volumeSpikeRatio15m}x`,
+            `1H/4H: ${macro.trend1h ?? macro.regime}/${macro.trend4h ?? macro.regime} (EMA50 ✅) | BTC: ${macro.btcChange1hPct >= 0 ? "+" : ""}${macro.btcChange1hPct}%${orderFlowTag}`
+          ]
+        : [
+            `R:R 1:${tech.riskRewardRatio} talabga mos (${tradeMode}) | Tavsiya hajm: ${suggestedSizeMultiplier.toFixed(1)}x`,
+            `Reyting: ${longTermStars.label} | RSI ${tech.rsi14}${adxTag}${tech.isPullbackReclaim ? " | Pullback-Reclaim ✅" : ""}`,
+            `1H/4H: ${macro.trend1h ?? macro.regime}/${macro.trend4h ?? macro.regime} | BTC: ${macro.btcChange1hPct >= 0 ? "+" : ""}${macro.btcChange1hPct}%${orderFlowTag}`
+          ]
       : rejectReasons;
 
   return {

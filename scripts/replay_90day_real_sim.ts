@@ -799,7 +799,7 @@ async function verifyLiveProductionWiring(
 
   const { coin, bi, t, dir } = sample;
   const btc = U.coins[U.btcIdx];
-  const sliceBars = coin.raw15m.slice(Math.max(0, bi - 78), bi + 1);
+  const sliceBars = coin.raw15m.slice(Math.max(0, bi - 99), bi + 1);
   // Append dummy unfinished current candle because runTechnicianAgent slices off the last open candle
   const lastClosed = sliceBars[sliceBars.length - 1];
   const klines: MexcKline[] = [

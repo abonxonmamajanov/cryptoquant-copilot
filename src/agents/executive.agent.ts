@@ -88,7 +88,7 @@ export function formatThreeLineAgentSummary(
     critic.strategyType === "MEAN_REV_TREND" || tech.isMeanRevTrend
       ? " [Precision BB Mean-Rev]"
       : critic.strategyType === "CLEAN_BREAKOUT" || tech.isCleanBreakout
-        ? " [Clean Breakout]"
+        ? " [Precision Breakout]"
         : tech.isPullbackReclaim
           ? " [Pullback]"
           : tech.isRallyRejection
@@ -127,8 +127,18 @@ export function formatTelegramSignalCard(
     tech.tp3Price ??
     roundPrice(tech.entryPrice + (tech.takeProfitPrice - tech.entryPrice) * 1.35);
   const isMeanRev = critic.strategyType === "MEAN_REV_TREND" || tech.isMeanRevTrend;
-  const tp1SplitLabel = isMeanRev ? "70% yopish → SL BE+" : "60% yopish";
-  const tp2SplitLabel = isMeanRev ? "30% asosiy" : "40% asosiy";
+  const isBreakout =
+    !isMeanRev && (critic.strategyType === "CLEAN_BREAKOUT" || tech.isCleanBreakout);
+  const tp1SplitLabel = isMeanRev
+    ? "70% yopish → SL BE+"
+    : isBreakout
+      ? "65% yopish → SL BE+"
+      : "60% yopish";
+  const tp2SplitLabel = isMeanRev
+    ? "30% asosiy"
+    : isBreakout
+      ? "35% asosiy"
+      : "40% asosiy";
   const starsText = critic.longTermStars ? ` | ${critic.longTermStars.label}` : "";
   const sizeMult = critic.suggestedSizeMultiplier ?? 1.0;
   const threeLineSummary = formatThreeLineAgentSummary(tech, macro, critic, fundamental, orderFlow);
@@ -159,10 +169,12 @@ export function formatTelegramSignalCard(
 export function formatTp1BreakevenCard(trade: DemoTradeItem): string {
   const dirTag = trade.direction === "SHORT" ? "🔴 SHORT 1x" : "🟢 LONG";
   const isMeanRev = trade.strategyType === "MEAN_REV_TREND";
-  const tp1Pct = isMeanRev ? "70%" : "60%";
-  const remPct = isMeanRev ? "30%" : "40%";
-  const slModeUz = isMeanRev ? "zararsiz+ (BE+) himoyaga" : "yumshoq himoyaga";
-  const trailNote = isMeanRev
+  const isBreakout = trade.strategyType === "CLEAN_BREAKOUT";
+  const isPrecisionExit = isMeanRev || isBreakout;
+  const tp1Pct = isMeanRev ? "70%" : isBreakout ? "65%" : "60%";
+  const remPct = isMeanRev ? "30%" : isBreakout ? "35%" : "40%";
+  const slModeUz = isPrecisionExit ? "zararsiz+ (BE+) himoyaga" : "yumshoq himoyaga";
+  const trailNote = isPrecisionExit
     ? trade.direction === "SHORT"
       ? "-1.0R da -0.45R foyda himoyasiga tushadi"
       : "1.0R da +0.45R ga ko'tariladi"

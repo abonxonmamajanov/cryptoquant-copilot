@@ -10,7 +10,7 @@ import {
   upsertTrackedSignalNonBlocking
 } from "./persistence.service";
 import type { SignalStrategyType } from "../agents/criticRisk.agent";
-import { PRECISION_80_CONFIG } from "../agents/technician.agent";
+import { PRECISION_80_CONFIG, PRECISION_BREAKOUT_CONFIG } from "../agents/technician.agent";
 import { SPOT_1D_CONFIG } from "../config/spot1d.config";
 import type { Spot1dCandidate } from "./spot1d.service";
 
@@ -530,21 +530,26 @@ export function evaluateTrackedSignals(
 
     const isShort = sig.direction === "SHORT";
     const isMeanRev = sig.strategyType === "MEAN_REV_TREND";
+    const isCleanBreakout = sig.strategyType === "CLEAN_BREAKOUT";
     const isSpot1d = sig.strategyType === "SPOT_1D" || sig.tradeMode === "SPOT_1D";
-    const isPrecisionExit = isMeanRev || isSpot1d;
+    const isPrecisionExit = isMeanRev || isCleanBreakout || isSpot1d;
     const tp1W = isSpot1d
       ? SPOT_1D_CONFIG.tp1Weight
       : isMeanRev
         ? PRECISION_80_CONFIG.tp1Weight
-        : TP1_WEIGHT;
+        : isCleanBreakout
+          ? PRECISION_BREAKOUT_CONFIG.tp1Weight
+          : TP1_WEIGHT;
     const tp2W = isSpot1d
       ? SPOT_1D_CONFIG.tp2Weight
       : isMeanRev
         ? PRECISION_80_CONFIG.tp2Weight
-        : TP2_WEIGHT;
-    const splitLabel = isPrecisionExit ? "70/30" : "60/40";
-    const tp1PctLabel = isPrecisionExit ? "70%" : "60%";
-    const remPctLabel = isPrecisionExit ? "30%" : "40%";
+        : isCleanBreakout
+          ? PRECISION_BREAKOUT_CONFIG.tp2Weight
+          : TP2_WEIGHT;
+    const splitLabel = isCleanBreakout ? "65/35" : isPrecisionExit ? "70/30" : "60/40";
+    const tp1PctLabel = isCleanBreakout ? "65%" : isPrecisionExit ? "70%" : "60%";
+    const remPctLabel = isCleanBreakout ? "35%" : isPrecisionExit ? "30%" : "40%";
     const dirLabel = isShort ? "SHORT 1x" : "LONG";
     const pnlPct = Number(dirPctDiff(sig.direction, sig.entryPrice, live).toFixed(2));
     const tp1Pct = dirPctDiff(sig.direction, sig.entryPrice, sig.tp1Price);
@@ -552,13 +557,15 @@ export function evaluateTrackedSignals(
     const tp3Pct = dirPctDiff(sig.direction, sig.entryPrice, sig.tp3Price);
     const risk = Math.max(Math.abs(sig.entryPrice - sig.initialStopLossPrice), sig.entryPrice * 0.008);
 
-    // Stage 8.1/9.0 verified exit profiles (MEAN_REV_TREND & SPOT_1D Pro):
-    // - TP1 (70%) -> moves remaining 30% SL to BE+ (+0.03R / +0.05R profit lock)
-    // - 1.00R triggers +0.45R trailing stop -> TP2 (30% @ 1.50R)
-    // Legacy Stage 6.2 profile preserved for Pullback/Breakout: 60/40, -0.2R soft SL, 2.3R -> +0.5R trail
+    // Stage 9.0/9.1 verified Precision exit profiles (MEAN_REV_TREND 70/30, CLEAN_BREAKOUT 65/35, SPOT_1D 70/30):
+    // - TP1 -> moves remaining SL to BE+ (+0.03R / +0.05R profit lock)
+    // - 1.00R triggers +0.45R trailing stop -> TP2 (1.50R / 1.60R)
+    // Legacy Stage 6.2 profile preserved for Pullback/Rally: 60/40, -0.2R soft SL, 2.3R -> +0.5R trail
     const postTp1Mult = isSpot1d
       ? SPOT_1D_CONFIG.postTp1SlR
-      : PRECISION_80_CONFIG.postTp1SlR;
+      : isCleanBreakout
+        ? PRECISION_BREAKOUT_CONFIG.postTp1SlR
+        : PRECISION_80_CONFIG.postTp1SlR;
     const softProtectionSl = isPrecisionExit
       ? isShort
         ? roundTrackerPrice(sig.entryPrice - risk * postTp1Mult)
@@ -570,12 +577,16 @@ export function evaluateTrackedSignals(
       ? SPOT_1D_CONFIG.trailTriggerR
       : isMeanRev
         ? PRECISION_80_CONFIG.trailTriggerR
-        : 2.3;
+        : isCleanBreakout
+          ? PRECISION_BREAKOUT_CONFIG.trailTriggerR
+          : 2.3;
     const trailLockMult = isSpot1d
       ? SPOT_1D_CONFIG.trailLockR
       : isMeanRev
         ? PRECISION_80_CONFIG.trailLockR
-        : 0.5;
+        : isCleanBreakout
+          ? PRECISION_BREAKOUT_CONFIG.trailLockR
+          : 0.5;
     const trailTriggerPrice = isShort
       ? sig.entryPrice - risk * trailTrigMult
       : sig.entryPrice + risk * trailTrigMult;
@@ -734,9 +745,11 @@ export function evaluateTrackedSignals(
         ? MAX_HOLD_SPOT_1D_MS
         : isMeanRev
           ? PRECISION_80_CONFIG.maxHoldHours * 60 * 60 * 1000
-          : sig.tradeMode === "SWING"
-            ? MAX_HOLD_SWING_MS
-            : MAX_HOLD_INTRADAY_MS;
+          : isCleanBreakout
+            ? PRECISION_BREAKOUT_CONFIG.maxHoldHours * 60 * 60 * 1000
+            : sig.tradeMode === "SWING"
+              ? MAX_HOLD_SWING_MS
+              : MAX_HOLD_INTRADAY_MS;
     if (now - new Date(sig.sentAt).getTime() >= maxHold) {
       sig.status = "EXPIRED";
       sig.closedAt = new Date(now).toISOString();

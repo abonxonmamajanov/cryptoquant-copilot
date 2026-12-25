@@ -282,6 +282,14 @@ function buildLightweightSkippedMacro(
   };
 }
 
+export function isDailyRolloverQuietWindow(now = Date.now()): boolean {
+  if ((process.env.ALLOW_ROLLOVER_DISPATCH ?? "false").toLowerCase() === "true") {
+    return false;
+  }
+  const utcHour = new Date(now).getUTCHours();
+  return utcHour >= 22;
+}
+
 export async function runFiveAgentPipeline(scoutOptions?: ScoutScanOptions): Promise<{
   scoutSnapshot: ScoutScanSnapshot;
   pipelineSnapshot: PipelineRunSnapshot;
@@ -292,12 +300,12 @@ export async function runFiveAgentPipeline(scoutOptions?: ScoutScanOptions): Pro
   const monitorRes = await runFastMonitorCycle();
   const { allTickers, tp1BreakevenThisRun, closedTradesThisRun, signalAlertsThisRun } = monitorRes;
 
-  // 2. Broad TOP 250-300 + 20 Wildcard Scout Scan (1 lightweight 15m call per coin, cached for Technician)
+  // 2. Stage 9.1 Adaptive Multi-Tier Scout Scan (1 lightweight 15m call per coin, cached for Technician)
   const scoutSnapshot = await runScoutScan(allTickers, scoutOptions);
   pushActivityLog(
     "SCOUT",
     "INFO",
-    `Keng voronka tugadi: ${scoutSnapshot.deepScannedCount} ta koin skanerlandi (${scoutSnapshot.prefilterPassedCount ?? 0} ta 15m nomzod, ${scoutSnapshot.durationMs}ms)`
+    `Adaptiv voronka tugadi: ${scoutSnapshot.deepScannedCount} ta koin skanerlandi (${scoutSnapshot.prefilterPassedCount ?? 0} ta 15m nomzod, ${scoutSnapshot.durationMs}ms)`
   );
 
   // Select all pre-filtered technical setups (up to 30), plus top 6 fallback candidates for telemetry visibility
@@ -321,17 +329,20 @@ export async function runFiveAgentPipeline(scoutOptions?: ScoutScanOptions): Pro
   const records: EvaluatedSignalRecord[] = [];
   let deepAnalyzedCount = 0;
 
-  // 3. Stage 8.0 Lazy Inverted Pyramid Execution:
+  // 3. Stage 8.0/9.1 Lazy Inverted Pyramid Execution:
   //    Run Technician FIRST (0 extra API calls from Scout cache).
   //    SKIP coins NEVER waste MacroFlow, Fundamental, or 2.5s Anti-Spoofing OrderFlow API calls!
   for (const candidate of evaluationPool) {
     const rawTechnician = await runTechnicianAgent(candidate);
+    const isPrecisionSetup =
+      rawTechnician.isMeanRevTrend === true ||
+      rawTechnician.setupType === "MEAN_REV_TREND" ||
+      rawTechnician.isCleanBreakout === true ||
+      rawTechnician.setupType === "CLEAN_BREAKOUT";
 
     if (
       rawTechnician.direction === "SKIP" ||
-      (env.LIVE_STRATEGY_PROFILE === "PRECISION_80" &&
-        !rawTechnician.isMeanRevTrend &&
-        rawTechnician.setupType !== "MEAN_REV_TREND")
+      (env.LIVE_STRATEGY_PROFILE === "PRECISION_80" && !isPrecisionSetup)
     ) {
       // Only include up to MAX_DISPLAY_FALLBACK skipped records for Dashboard telemetry
       if (records.length < MAX_DISPLAY_FALLBACK) {
@@ -340,7 +351,7 @@ export async function runFiveAgentPipeline(scoutOptions?: ScoutScanOptions): Pro
         if (rawTechnician.direction !== "SKIP") {
           criticRisk.verdict = "REJECT";
           criticRisk.reasons = [
-            "Stage 8.1 Precision-80 filtri: faqat 90 kunlik tasdiqlangan MEAN_REV_TREND (81.7% WR) signallari yuboriladi"
+            "Stage 9.1 Dual Precision filtri: faqat 180 kunlik tasdiqlangan MEAN_REV_TREND va PRECISION CLEAN_BREAKOUT signallari yuboriladi"
           ];
         }
         records.push({
@@ -447,6 +458,7 @@ export async function runFiveAgentPipeline(scoutOptions?: ScoutScanOptions): Pro
       return (b.criticRisk.longTermStars?.count ?? 0) - (a.criticRisk.longTermStars?.count ?? 0);
     });
 
+  const rolloverQuiet = isDailyRolloverQuietWindow();
   let dispatchedThisCandle = 0;
   for (const record of approvedRecords) {
     const { scout: candidate, technician, macroFlow, fundamental, orderFlow, criticRisk } = record;
@@ -462,6 +474,15 @@ export async function runFiveAgentPipeline(scoutOptions?: ScoutScanOptions): Pro
     if (unifiedCb.active) {
       criticRisk.reasons.push(
         unifiedCb.reasonUz || "Circuit Breaker faol — yangi signallar pauzada"
+      );
+    } else if (rolloverQuiet) {
+      criticRisk.reasons.push(
+        "UTC 22:00–23:59 kunlik yopilish (Daily Rollover) himoyasi faol — bu soatda likvidlik siyrak"
+      );
+      pushActivityLog(
+        "CRITIC",
+        "WARN",
+        `${candidate.symbol} (${technician.direction}): UTC 22:00–23:59 Daily Rollover himoyasi sabab avto-yuborish to'xtatildi`
       );
     } else if (dispatchedThisCandle >= MAX_DISPATCH_PER_CANDLE) {
       criticRisk.reasons.push(

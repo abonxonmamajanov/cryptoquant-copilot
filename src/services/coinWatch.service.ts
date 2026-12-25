@@ -465,14 +465,17 @@ export async function evaluateWatchedCoinsDeep(now = Date.now()): Promise<WatchA
         markEventFired(item, "OI_SURGE", now);
       }
 
-      // 6. Stage 8.1 Precision-80 Ready Entry (even if coin volume < $1.5M!)
+      // 6. Stage 9.1 Dual Precision Ready Entry (MEAN_REV_TREND or CLEAN_BREAKOUT)
       if (
         criticRisk.verdict === "APPROVE" &&
-        criticRisk.strategyType === "MEAN_REV_TREND" &&
+        (criticRisk.strategyType === "MEAN_REV_TREND" ||
+          criticRisk.strategyType === "CLEAN_BREAKOUT") &&
         canFireEvent(item, "PRECISION_READY", COOLDOWN_SIGNAL_MS, now)
       ) {
+        const stratTag =
+          criticRisk.strategyType === "CLEAN_BREAKOUT" ? "PRECISION BREAKOUT" : "PRECISION MEAN-REV";
         events.push(
-          `🎯 *PRECISION-80 (81.2% WR) TAYYOR KIRISH (${technician.direction === "SHORT" ? "SHORT 1x" : "LONG"}):* Entry \`${technician.entryPrice}\` | TP1 \`${technician.tp1Price}\` | TP2 \`${technician.tp2Price}\` | SL \`${technician.stopLossPrice}\``
+          `🎯 *${stratTag} TAYYOR KIRISH (${technician.direction === "SHORT" ? "SHORT 1x" : "LONG"}):* Entry \`${technician.entryPrice}\` | TP1 \`${technician.tp1Price}\` | TP2 \`${technician.tp2Price}\` | SL \`${technician.stopLossPrice}\``
         );
         eventKeys.push("PRECISION_READY");
         markEventFired(item, "PRECISION_READY", now);

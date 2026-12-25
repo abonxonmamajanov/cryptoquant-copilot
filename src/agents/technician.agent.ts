@@ -32,6 +32,7 @@ export const PRECISION_80_CONFIG = {
   minAdx4h: 15,
   midcapMinAdx1h: 17,
   midcapMinAdx4h: 17,
+  minH4DistFromEma50Pct: 4.0,
   minVolSpike15m: 1.0,
   maxAtrPct: 3.0,
   midcapMaxAtrPct: 2.2,
@@ -44,6 +45,45 @@ export const PRECISION_80_CONFIG = {
   tp3R: 2.2,
   tp1Weight: 0.7,
   tp2Weight: 0.3,
+  postTp1SlR: 0.03,
+  trailTriggerR: 1.0,
+  trailLockR: 0.45,
+  maxHoldHours: 72
+} as const;
+
+/**
+ * Stage 9.1 Verified All-Weather Precision Breakout Engine (180-Day Bull +40% / Bear -41% Walk-Forward):
+ * Pairs with MEAN_REV_TREND to capture strong directional breakouts when coins do not dip to Lower/Upper BB.
+ * Verified across 6 months (40 coins, 0.25% friction, SL-first): +113$ vs Stage 9.0, 5/6 months profitable,
+ * Bull90 +$20 (PF 1.10) & Bear90 +$69 (75% WR, PF 1.51), MaxDD -3.7%.
+ */
+export const PRECISION_BREAKOUT_CONFIG = {
+  strategyName: "CLEAN_BREAKOUT" as const,
+  minVolSpike15m: 1.8,
+  midcapMinVolSpike15m: 2.0,
+  minBodyAtrRatio: 0.8,
+  minAdx15m: 20,
+  minAdx1h: 18,
+  minAdx4h: 18,
+  midcapMinAdx1h: 20,
+  midcapMinAdx4h: 20,
+  minH4DistFromEma50Pct: 4.0,
+  maxAtrPct: 2.5,
+  midcapMaxAtrPct: 2.2,
+  maxStretchFromEma21Pct: 2.5,
+  max24hChangeAbsPct: 18,
+  longRsiMin: 52,
+  longRsiMax: 68,
+  shortRsiMin: 32,
+  shortRsiMax: 48,
+  slAtrMult: 2.5,
+  slMinPct: 2.5,
+  slMaxPct: 4.0,
+  tp1R: 0.65,
+  tp2R: 1.6,
+  tp3R: 2.3,
+  tp1Weight: 0.65,
+  tp2Weight: 0.35,
   postTp1SlR: 0.03,
   trailTriggerR: 1.0,
   trailLockR: 0.45,
@@ -254,11 +294,32 @@ export function recomputeLevelsForMode(
   const roundedEntry = roundPrice(entryPrice);
   const atr14 = Math.max(0, tech.atr14);
   const isMeanRev = Boolean(tech.isMeanRevTrend || tech.setupType === "MEAN_REV_TREND");
+  const isPrecisionBreakout =
+    !isMeanRev && Boolean(tech.isCleanBreakout || tech.setupType === "CLEAN_BREAKOUT");
+  const isPrecisionGeometry = isMeanRev || isPrecisionBreakout;
 
-  const mult1 = isMeanRev ? PRECISION_80_CONFIG.tp1R : mode === "SWING" ? 2.0 : 1.8;
-  const mult2 = isMeanRev ? PRECISION_80_CONFIG.tp2R : mode === "SWING" ? 3.4 : 3.0;
-  const mult3 = isMeanRev ? PRECISION_80_CONFIG.tp3R : mode === "SWING" ? 4.6 : 4.0;
-  const minSnapRr = isMeanRev ? 1.25 : 2.0;
+  const mult1 = isMeanRev
+    ? PRECISION_80_CONFIG.tp1R
+    : isPrecisionBreakout
+      ? PRECISION_BREAKOUT_CONFIG.tp1R
+      : mode === "SWING"
+        ? 2.0
+        : 1.8;
+  const mult2 = isMeanRev
+    ? PRECISION_80_CONFIG.tp2R
+    : isPrecisionBreakout
+      ? PRECISION_BREAKOUT_CONFIG.tp2R
+      : mode === "SWING"
+        ? 3.4
+        : 3.0;
+  const mult3 = isMeanRev
+    ? PRECISION_80_CONFIG.tp3R
+    : isPrecisionBreakout
+      ? PRECISION_BREAKOUT_CONFIG.tp3R
+      : mode === "SWING"
+        ? 4.6
+        : 4.0;
+  const minSnapRr = isMeanRev ? 1.25 : isPrecisionBreakout ? 1.3 : 2.0;
 
   if (tech.direction === "SHORT") {
     const resistance20 = tech.resistanceLevel > 0 ? tech.resistanceLevel : entryPrice * 1.02;
@@ -268,11 +329,12 @@ export function recomputeLevelsForMode(
         : resistance20;
 
     let stopLossPrice: number;
-    if (isMeanRev) {
-      // Stage 8.1 Verified MEAN_REV_TREND SHORT bounds: +2.5% .. +4.0% (2.5x ATR / 20-bar Swing)
-      const minPct = PRECISION_80_CONFIG.slMinPct / 100;
-      const maxPct = PRECISION_80_CONFIG.slMaxPct / 100;
-      const atrStop = entryPrice + Math.max(atr14 * PRECISION_80_CONFIG.slAtrMult, entryPrice * minPct);
+    if (isPrecisionGeometry) {
+      // Stage 8.1/9.1 Verified Precision SHORT bounds: +2.5% .. +4.0% (2.5x ATR / 20-bar Swing)
+      const cfg = isMeanRev ? PRECISION_80_CONFIG : PRECISION_BREAKOUT_CONFIG;
+      const minPct = cfg.slMinPct / 100;
+      const maxPct = cfg.slMaxPct / 100;
+      const atrStop = entryPrice + Math.max(atr14 * cfg.slAtrMult, entryPrice * minPct);
       const maxCeil = entryPrice * (1 + maxPct);
       const resStop = resistance20 * 1.004;
       const rawStop = Math.min(maxCeil, Math.max(atrStop, resStop));
@@ -303,7 +365,7 @@ export function recomputeLevelsForMode(
         roundedEntry * 0.01,
         Math.min(
           roundedEntry - riskPerUnit * mult3,
-          tp2Price - riskPerUnit * (isMeanRev ? 0.5 : 0.8),
+          tp2Price - riskPerUnit * (isPrecisionGeometry ? 0.5 : 0.8),
           tp2Price * 0.992
         )
       )
@@ -330,7 +392,11 @@ export function recomputeLevelsForMode(
           tp2Price = snapPrice;
           tpSnappedToBidWall = true;
         }
-      } else if (!isMeanRev && snapPrice <= roundedEntry - riskPerUnit * 1.4 && snapPrice > tp1Price) {
+      } else if (
+        !isPrecisionGeometry &&
+        snapPrice <= roundedEntry - riskPerUnit * 1.4 &&
+        snapPrice > tp1Price
+      ) {
         const tp2Rr = (roundedEntry - tp2Price) / riskPerUnit;
         if (
           tp2Rr >= minSnapRr &&
@@ -364,14 +430,16 @@ export function recomputeLevelsForMode(
     const adxTag = typeof tech.adx14 === "number" ? `, ADX=${tech.adx14}` : "";
     const setupTag = isMeanRev
       ? " (BB Mean-Rev 81.7%)"
-      : tech.isRallyRejection
-        ? " (Rally-Rejection)"
-        : tech.isCleanBreakout
-          ? " (Clean Breakdown)"
+      : isPrecisionBreakout
+        ? " (Precision Breakdown)"
+        : tech.isRallyRejection
+          ? " (Rally-Rejection)"
           : "";
     const summary = isMeanRev
       ? `${mode} SHORT (1x) Precision BB(20,${PRECISION_80_CONFIG.bbStdMult})${setupTag}${tpSnappedToBidWall ? " [Bid-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, TP1=0.55R/TP2=1.5R`
-      : `${mode} SHORT (1x) EMA9<21<50${setupTag}${tpSnappedToBidWall ? " [Bid-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, R:R=1:${riskRewardRatio}`;
+      : isPrecisionBreakout
+        ? `${mode} SHORT (1x) Precision Clean Breakdown${tpSnappedToBidWall ? " [Bid-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, TP1=0.65R/TP2=1.6R`
+        : `${mode} SHORT (1x) EMA9<21<50${setupTag}${tpSnappedToBidWall ? " [Bid-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, R:R=1:${riskRewardRatio}`;
 
     return {
       ...tech,
@@ -399,11 +467,12 @@ export function recomputeLevelsForMode(
   let stopLossPrice: number;
   let riskPerUnit: number;
 
-  if (isMeanRev) {
-    // Stage 8.1 Verified MEAN_REV_TREND LONG bounds: -2.5% .. -4.0% (2.5x ATR / 20-bar Swing)
-    const minPct = PRECISION_80_CONFIG.slMinPct / 100;
-    const maxPct = PRECISION_80_CONFIG.slMaxPct / 100;
-    const atrStop = entryPrice - Math.max(atr14 * PRECISION_80_CONFIG.slAtrMult, entryPrice * minPct);
+  if (isPrecisionGeometry) {
+    // Stage 8.1/9.1 Verified Precision LONG bounds: -2.5% .. -4.0% (2.5x ATR / 20-bar Swing)
+    const cfg = isMeanRev ? PRECISION_80_CONFIG : PRECISION_BREAKOUT_CONFIG;
+    const minPct = cfg.slMinPct / 100;
+    const maxPct = cfg.slMaxPct / 100;
+    const atrStop = entryPrice - Math.max(atr14 * cfg.slAtrMult, entryPrice * minPct);
     const maxFloor = entryPrice * (1 - maxPct);
     const supportStop = support20 * 0.996;
     const rawStop = Math.max(maxFloor, Math.min(atrStop, supportStop));
@@ -432,7 +501,7 @@ export function recomputeLevelsForMode(
   const tp3Price = roundPrice(
     Math.max(
       roundedEntry + riskPerUnit * mult3,
-      tp2Price + riskPerUnit * (isMeanRev ? 0.5 : 0.8),
+      tp2Price + riskPerUnit * (isPrecisionGeometry ? 0.5 : 0.8),
       tp2Price * 1.008
     )
   );
@@ -457,7 +526,11 @@ export function recomputeLevelsForMode(
         tp2Price = snapPrice;
         tpSnappedToAskWall = true;
       }
-    } else if (!isMeanRev && snapPrice >= roundedEntry + riskPerUnit * 1.4 && snapPrice < tp1Price) {
+    } else if (
+      !isPrecisionGeometry &&
+      snapPrice >= roundedEntry + riskPerUnit * 1.4 &&
+      snapPrice < tp1Price
+    ) {
       const tp2Rr = (tp2Price - roundedEntry) / riskPerUnit;
       if (
         tp2Rr >= minSnapRr &&
@@ -491,16 +564,18 @@ export function recomputeLevelsForMode(
   const adxTag = typeof tech.adx14 === "number" ? `, ADX=${tech.adx14}` : "";
   const longSetupTag = isMeanRev
     ? " (BB Mean-Rev 81.7%)"
-    : tech.isPullbackReclaim
-      ? " (Pullback-Reclaim)"
-      : tech.isCleanBreakout
-        ? " (Clean Breakout)"
+    : isPrecisionBreakout
+      ? " (Precision Breakout)"
+      : tech.isPullbackReclaim
+        ? " (Pullback-Reclaim)"
         : "";
   const summary =
     tech.direction === "LONG"
       ? isMeanRev
         ? `${mode} LONG Precision BB(20,${PRECISION_80_CONFIG.bbStdMult})${longSetupTag}${tpSnappedToAskWall ? " [Ask-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, TP1=0.55R/TP2=1.5R`
-        : `${mode} EMA9>21>50${longSetupTag}${tpSnappedToAskWall ? " [Ask-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, R:R=1:${riskRewardRatio}`
+        : isPrecisionBreakout
+          ? `${mode} LONG Precision Clean Breakout${tpSnappedToAskWall ? " [Ask-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, TP1=0.65R/TP2=1.6R`
+          : `${mode} EMA9>21>50${longSetupTag}${tpSnappedToAskWall ? " [Ask-Wall TP]" : ""}, RSI=${tech.rsi14}${adxTag}, R:R=1:${riskRewardRatio}`
       : tech.summary;
 
   return {
@@ -529,7 +604,7 @@ export async function runTechnicianAgent(
   const klines =
     cached && cached.length >= 60
       ? cached
-      : await fetchMexcKlines(candidate.symbol, "15m", 80);
+      : await fetchMexcKlines(candidate.symbol, "15m", 100);
   const closed = klines.length > 2 ? klines.slice(0, klines.length - 1) : klines;
   const closes = closed.map((k) => k.close);
 
@@ -587,6 +662,13 @@ export async function runTechnicianAgent(
   const isBullishCandle = Boolean(lastBar && lastBar.close > lastBar.open);
   const isBearishCandle = Boolean(lastBar && lastBar.close < lastBar.open);
 
+  // Stage 9.1 Tiered Effective Liquidity (accounts for Global Blue-Chip Bridge)
+  const effectiveLiqUsd = Math.max(
+    candidate.quoteVolume24hUsd,
+    (candidate.globalQuoteVolume24hUsd ?? 0) * 0.5
+  );
+  const isTier1Liquid = effectiveLiqUsd >= PRECISION_80_CONFIG.midcapLiquidityFloorUsd;
+
   // LONG Pullback-Reclaim check
   const recentDipLow = Math.min(lastBar?.low ?? entryPrice, prevBar?.low ?? entryPrice);
   const touchedBullEmaZone = recentDipLow <= ema9 * 1.004 && recentDipLow >= ema50 * 0.995;
@@ -617,7 +699,7 @@ export async function runTechnicianAgent(
     stretchBelowEma21Pct >= 0 &&
     stretchBelowEma21Pct <= 2.2;
 
-  // Stage 8.0 Clean Breakout / Breakdown check (18 closed candles high/low breakout + >=0.6 ATR body + >=1.5x vol)
+  // Stage 9.1 Precision Clean Breakout / Breakdown check (18-bar box break + >=0.8 ATR body + >=1.8x/2.0x vol)
   const prev18 = closed.slice(Math.max(0, closed.length - 19), Math.max(0, closed.length - 1));
   const resistance18 =
     prev18.length > 0 ? Math.max(...prev18.map((k) => k.high)) : resistanceLevel;
@@ -626,6 +708,12 @@ export async function runTechnicianAgent(
   const candleBody = lastBar ? Math.abs(lastBar.close - lastBar.open) : 0;
   const candleBodyAtrRatio = atr14 > 0 ? Number((candleBody / atr14).toFixed(2)) : 0;
   const emaSepPct = ema50 > 0 ? Math.abs(ema21 - ema50) / ema50 : 0;
+  const activeBoVolMin = isTier1Liquid
+    ? PRECISION_BREAKOUT_CONFIG.minVolSpike15m
+    : PRECISION_BREAKOUT_CONFIG.midcapMinVolSpike15m;
+  const activeBoMaxAtrPct = isTier1Liquid
+    ? PRECISION_BREAKOUT_CONFIG.maxAtrPct
+    : PRECISION_BREAKOUT_CONFIG.midcapMaxAtrPct;
 
   const isCleanLongBreakout =
     ema9 > ema21 &&
@@ -633,13 +721,15 @@ export async function runTechnicianAgent(
     ema21Rising &&
     emaSepPct >= 0.0005 &&
     Boolean(lastBar && lastBar.close > resistance18 && lastBar.close > lastBar.open) &&
-    candleBodyAtrRatio >= 0.6 &&
-    candidate.volumeSpikeRatio15m >= 1.5 &&
-    rsi14 >= 52 &&
-    rsi14 <= 68 &&
-    adx14 >= 20 &&
+    candleBodyAtrRatio >= PRECISION_BREAKOUT_CONFIG.minBodyAtrRatio &&
+    candidate.volumeSpikeRatio15m >= activeBoVolMin &&
+    rsi14 >= PRECISION_BREAKOUT_CONFIG.longRsiMin &&
+    rsi14 <= PRECISION_BREAKOUT_CONFIG.longRsiMax &&
+    adx14 >= PRECISION_BREAKOUT_CONFIG.minAdx15m &&
+    atrPct <= activeBoMaxAtrPct &&
     stretchAboveEma21Pct >= 0 &&
-    stretchAboveEma21Pct <= 3.0;
+    stretchAboveEma21Pct <= PRECISION_BREAKOUT_CONFIG.maxStretchFromEma21Pct &&
+    Math.abs(candidate.priceChange24hPct) <= PRECISION_BREAKOUT_CONFIG.max24hChangeAbsPct;
 
   const isCleanShortBreakdown =
     !isCleanLongBreakout &&
@@ -648,20 +738,21 @@ export async function runTechnicianAgent(
     ema21Falling &&
     emaSepPct >= 0.0005 &&
     Boolean(lastBar && lastBar.close < support18 && lastBar.close < lastBar.open) &&
-    candleBodyAtrRatio >= 0.6 &&
-    candidate.volumeSpikeRatio15m >= 1.5 &&
-    rsi14 >= 32 &&
-    rsi14 <= 48 &&
-    adx14 >= 20 &&
+    candleBodyAtrRatio >= PRECISION_BREAKOUT_CONFIG.minBodyAtrRatio &&
+    candidate.volumeSpikeRatio15m >= activeBoVolMin &&
+    rsi14 >= PRECISION_BREAKOUT_CONFIG.shortRsiMin &&
+    rsi14 <= PRECISION_BREAKOUT_CONFIG.shortRsiMax &&
+    adx14 >= PRECISION_BREAKOUT_CONFIG.minAdx15m &&
+    atrPct <= activeBoMaxAtrPct &&
     stretchBelowEma21Pct >= 0 &&
-    stretchBelowEma21Pct <= 3.0;
+    stretchBelowEma21Pct <= PRECISION_BREAKOUT_CONFIG.maxStretchFromEma21Pct &&
+    Math.abs(candidate.priceChange24hPct) <= PRECISION_BREAKOUT_CONFIG.max24hChangeAbsPct;
 
   const isCleanBreakout = isCleanLongBreakout || isCleanShortBreakdown;
 
-  // Stage 9.0 Tiered Precision Strategy:
-  // - Tier-1 Large-Caps (>=$1.5M): BB(20, 1.70), ADX 1H/4H >= 15, ATR <= 3.0%
+  // Stage 9.0/9.1 Tiered Precision Strategy:
+  // - Tier-1 Large-Caps (>=$1.5M effective): BB(20, 1.70), ADX 1H/4H >= 15, ATR <= 3.0%
   // - Tier-2 Liquid Mid-Caps (<$1.5M): BB(20, 1.85), ADX 1H/4H >= 17, ATR <= 2.2%
-  const isTier1Liquid = candidate.quoteVolume24hUsd >= PRECISION_80_CONFIG.midcapLiquidityFloorUsd;
   const activeBbMult = isTier1Liquid
     ? PRECISION_80_CONFIG.bbStdMult
     : PRECISION_80_CONFIG.midcapBbStdMult;
@@ -783,15 +874,15 @@ export async function runTechnicianAgent(
     if (ema21 < ema50) techScore += 12;
     if (ema21Falling) techScore += 6;
     if (isRallyRejection) techScore += 16;
-    else if (isCleanShortBreakdown) techScore += 16;
+    else if (isCleanShortBreakdown) techScore += 18;
     if (rsi14 >= 40 && rsi14 <= 56) techScore += 20;
-    else if (isCleanShortBreakdown && rsi14 >= 32 && rsi14 < 40) techScore += 16;
+    else if (isCleanShortBreakdown && rsi14 >= 32 && rsi14 < 40) techScore += 18;
     else if (rsi14 > 56 && rsi14 <= 58) techScore += 12;
     else if (rsi14 < 40 || rsi14 > 65) techScore -= 18;
     if (adx14 >= 25) techScore += 4;
     else if (isChoppyMarket) techScore -= 12;
     if (distToEma9Pct <= 1.2 && stretchBelowEma21Pct <= 2.2) techScore += 8;
-    else if (isCleanShortBreakdown && stretchBelowEma21Pct <= 3.0) techScore += 6;
+    else if (isCleanShortBreakdown && stretchBelowEma21Pct <= 2.5) techScore += 6;
     else if (stretchBelowEma21Pct > 2.2) techScore -= 16;
     if (distBelowResPct <= 3.5) techScore += 4;
     techScore += 6;
@@ -800,16 +891,16 @@ export async function runTechnicianAgent(
     if (ema21 > ema50) techScore += 12;
     if (ema21Rising) techScore += 6;
     if (isPullbackReclaim) techScore += 16;
-    else if (isCleanLongBreakout) techScore += 16;
+    else if (isCleanLongBreakout) techScore += 18;
     if (rsi14 >= 44 && rsi14 <= 60) techScore += 20;
-    else if (isCleanLongBreakout && rsi14 > 60 && rsi14 <= 68) techScore += 16;
+    else if (isCleanLongBreakout && rsi14 > 60 && rsi14 <= 68) techScore += 18;
     else if (rsi14 >= 42 && rsi14 < 44) techScore += 12;
     else if (rsi14 > 60 && rsi14 <= 65) techScore += 2;
     else if (rsi14 > 65 || rsi14 < 38) techScore -= 18;
     if (adx14 >= 25) techScore += 4;
     else if (isChoppyMarket) techScore -= 12;
     if (distToEma9Pct <= 1.2 && stretchAboveEma21Pct <= 2.2) techScore += 8;
-    else if (isCleanLongBreakout && stretchAboveEma21Pct <= 3.0) techScore += 6;
+    else if (isCleanLongBreakout && stretchAboveEma21Pct <= 2.5) techScore += 6;
     else if (stretchAboveEma21Pct > 2.2) techScore -= 16;
     if (distAboveSupportPct <= 3.5) techScore += 4;
     techScore += 6;
@@ -820,9 +911,10 @@ export async function runTechnicianAgent(
     direction === "SHORT"
       ? ema9 < ema21 * 0.997 && ema21 < ema50 && rsi14 >= 34 && rsi14 <= 56 && atrPct >= 0.4
       : ema9 > ema21 * 1.003 && ema21 > ema50 && rsi14 >= 44 && rsi14 <= 66 && atrPct >= 0.4;
-  const tradeMode: TradeMode = isMeanRevTrend
-    ? modeHint ?? "INTRADAY"
-    : modeHint ?? (isSwingTech ? "SWING" : "INTRADAY");
+  const tradeMode: TradeMode =
+    isMeanRevTrend || isCleanBreakout
+      ? modeHint ?? "INTRADAY"
+      : modeHint ?? (isSwingTech ? "SWING" : "INTRADAY");
 
   const baseResult: TechnicalAnalysisResult = {
     symbol: candidate.symbol,

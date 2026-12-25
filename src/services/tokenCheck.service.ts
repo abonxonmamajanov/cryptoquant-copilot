@@ -1,4 +1,9 @@
-import { fetchMexcKlines, fetchMexcTicker24h } from "./mexcClient.service";
+import {
+  fetchMexcKlines,
+  fetchMexcTicker24h,
+  getCachedBinanceGlobalVolumes24h,
+  getCachedMexcFuturesMap
+} from "./mexcClient.service";
 import { isFilteredOutSymbol, ScoutCandidate } from "../agents/scout.agent";
 import { recomputeLevelsForMode, runTechnicianAgent } from "../agents/technician.agent";
 import { runMacroFlowAgent } from "../agents/macroFlow.agent";
@@ -58,9 +63,11 @@ export async function analyzeTokenOnDemand(rawInput: string): Promise<TokenCheck
 }
 
 async function computeTokenOnDemand(symbol: string): Promise<TokenCheckResult> {
-  const [ticker, klines15m] = await Promise.all([
+  const [ticker, klines15m, binVolMap, mexcFutMap] = await Promise.all([
     fetchMexcTicker24h(symbol),
-    fetchMexcKlines(symbol, "15m", 60)
+    fetchMexcKlines(symbol, "15m", 100),
+    getCachedBinanceGlobalVolumes24h().catch(() => new Map<string, number>()),
+    getCachedMexcFuturesMap().catch(() => new Map<string, { amount24Usd: number }>())
   ]);
 
   if (klines15m.length < 15) {
@@ -68,7 +75,7 @@ async function computeTokenOnDemand(symbol: string): Promise<TokenCheckResult> {
   }
 
   const latestClosed = klines15m[klines15m.length - 2];
-  const history = klines15m.slice(Math.max(0, klines15m.length - 22), klines15m.length - 2);
+  const history = klines15m.slice(Math.max(0, klines15m.length - 20), klines15m.length - 2);
   const avgQuoteVol =
     history.reduce((sum, k) => sum + k.quoteAssetVolume, 0) / Math.max(history.length, 1);
 
@@ -80,10 +87,14 @@ async function computeTokenOnDemand(symbol: string): Promise<TokenCheckResult> {
       ? Number((((latestClosed.close - latestClosed.open) / latestClosed.open) * 100).toFixed(2))
       : 0;
 
+  const binVol = binVolMap.get(symbol) ?? 0;
+  const futVol = mexcFutMap.get(symbol)?.amount24Usd ?? 0;
+  const globalQuoteVolume24hUsd = Math.round(Math.max(ticker.quoteVolume, binVol, futVol * 0.5));
+
   const priceChange24hPct = Number(ticker.priceChangePercent.toFixed(2));
   const volPoints = clamp((volumeSpikeRatio15m - 1) * 20, 0, 50);
   const momPoints = clamp(Math.abs(momentum15mPct) * 10, 0, 30);
-  const liqPoints = clamp((Math.log10(Math.max(ticker.quoteVolume, 10)) - 6) * 10, 0, 20);
+  const liqPoints = clamp((Math.log10(Math.max(globalQuoteVolume24hUsd, 10)) - 6) * 10, 0, 20);
   const scoutScore = Math.round(clamp(volPoints + momPoints + liqPoints, 0, 100));
 
   const reasons: string[] = [];
@@ -102,6 +113,7 @@ async function computeTokenOnDemand(symbol: string): Promise<TokenCheckResult> {
     lastPrice: ticker.lastPrice,
     priceChange24hPct,
     quoteVolume24hUsd: Math.round(ticker.quoteVolume),
+    globalQuoteVolume24hUsd,
     volumeSpikeRatio15m,
     momentum15mPct,
     scoutScore,
@@ -112,7 +124,7 @@ async function computeTokenOnDemand(symbol: string): Promise<TokenCheckResult> {
   };
 
   const [rawTechnician, macroFlow, fundamental, orderFlow] = await Promise.all([
-    runTechnicianAgent(scout),
+    runTechnicianAgent(scout, undefined, klines15m),
     runMacroFlowAgent(symbol),
     runFundamentalShield(symbol),
     runOrderFlowAnalysis(symbol, false)
@@ -138,7 +150,7 @@ async function computeTokenOnDemand(symbol: string): Promise<TokenCheckResult> {
     executive: null
   };
 
-  const chartPng = generate15mChartPng(klines15m, {
+  const chartPng = generate15mChartPng(klines15m.slice(-60), {
     symbol,
     direction: technician.direction,
     entryPrice: technician.entryPrice,
@@ -166,8 +178,18 @@ async function computeTokenOnDemand(symbol: string): Promise<TokenCheckResult> {
   );
 
   const isMeanRev = criticRisk.strategyType === "MEAN_REV_TREND" || technician.isMeanRevTrend;
-  const tp1Split = isMeanRev ? "70% yopish → SL BE+" : "60% yopish";
-  const tp2Split = isMeanRev ? "30% asosiy" : "40% asosiy";
+  const isBreakout =
+    !isMeanRev && (criticRisk.strategyType === "CLEAN_BREAKOUT" || technician.isCleanBreakout);
+  const tp1Split = isMeanRev
+    ? "70% yopish → SL BE+"
+    : isBreakout
+      ? "65% yopish → SL BE+"
+      : "60% yopish";
+  const tp2Split = isMeanRev
+    ? "30% asosiy"
+    : isBreakout
+      ? "35% asosiy"
+      : "40% asosiy";
   const sizeMult = criticRisk.suggestedSizeMultiplier ?? 1.0;
   const caption = [
     `🔎 *CRYPTOQUANT-COPILOT* | ${modeHeader}`,

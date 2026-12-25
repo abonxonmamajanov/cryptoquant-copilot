@@ -3,6 +3,8 @@ import { isFilteredOutSymbol } from "../agents/scout.agent";
 import { getBtcMacroState } from "../agents/macroFlow.agent";
 import {
   fetchMexcKlines,
+  getCachedBinanceGlobalVolumes24h,
+  getCachedMexcFuturesMap,
   getCachedMexcTickers24h,
   MexcKline,
   MexcTicker24h
@@ -451,23 +453,32 @@ export async function runSpot1dScan(
     return disabledSnap;
   }
 
-  const [allTickers, btcMacro, btcKlines1d] = await Promise.all([
+  const [allTickers, btcMacro, btcKlines1d, binVolMap, mexcFutMap] = await Promise.all([
     preloadedTickers ? Promise.resolve(preloadedTickers) : getCachedMexcTickers24h(),
     getBtcMacroState(),
-    fetchMexcKlines("BTCUSDT", "1d", 250).catch(() => [] as MexcKline[])
+    fetchMexcKlines("BTCUSDT", "1d", 250).catch(() => [] as MexcKline[]),
+    getCachedBinanceGlobalVolumes24h().catch(() => new Map<string, number>()),
+    getCachedMexcFuturesMap().catch(() => new Map<string, { amount24Usd: number }>())
   ]);
 
   const btcDailyGate = evaluateBtcDailyGateFromKlines(btcKlines1d, btcMacro.change1hPct);
   const btcCrashBlocked = !btcDailyGate.allowed;
 
+  const globalVolFor = (t: MexcTicker24h): number => {
+    const binVol = binVolMap.get(t.symbol) ?? 0;
+    const futVol = mexcFutMap.get(t.symbol)?.amount24Usd ?? 0;
+    return Math.max(t.quoteVolume, binVol, futVol * 0.5);
+  };
+
   const eligible = allTickers
-    .filter(
-      (t) =>
-        t.symbol.endsWith("USDT") &&
-        !isFilteredOutSymbol(t.symbol) &&
-        t.quoteVolume >= SPOT_1D_CONFIG.minQuoteVolume24hUsd
-    )
-    .sort((a, b) => b.quoteVolume - a.quoteVolume)
+    .filter((t) => {
+      if (!t.symbol.endsWith("USDT") || isFilteredOutSymbol(t.symbol)) return false;
+      if (t.quoteVolume >= SPOT_1D_CONFIG.minQuoteVolume24hUsd) return true;
+      const binVol = binVolMap.get(t.symbol) ?? 0;
+      const futVol = mexcFutMap.get(t.symbol)?.amount24Usd ?? 0;
+      return t.quoteVolume >= 150_000 && (binVol >= 5_000_000 || futVol >= 10_000_000);
+    })
+    .sort((a, b) => globalVolFor(b) - globalVolFor(a))
     .slice(0, SPOT_1D_CONFIG.maxScanUniverse);
 
   const results = await mapWithConcurrency(

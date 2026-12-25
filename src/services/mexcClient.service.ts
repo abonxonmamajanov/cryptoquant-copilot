@@ -126,6 +126,127 @@ export async function getCachedMexcTickers24h(maxAgeMs = 180_000): Promise<MexcT
   return fetchMexcTickers24h();
 }
 
+export interface MexcFuturesTickerInfo {
+  symbol: string; // normalized e.g. BTCUSDT
+  fundingRate: number; // decimal ratio e.g. 0.0001 (= 0.01%)
+  holdVol: number; // open interest contracts
+  amount24Usd: number; // 24h futures quote volume in USD
+  lastPrice: number;
+}
+
+const GLOBAL_VOL_TTL_MS = 5 * 60 * 1000;
+const FUTURES_TTL_MS = 3 * 60 * 1000;
+const BRIDGE_ERROR_BACKOFF_MS = 60_000;
+
+let cachedBinanceGlobalVolumes: { fetchedAt: number; ok: boolean; map: Map<string, number> } | null = null;
+let cachedMexcFutures: { fetchedAt: number; ok: boolean; map: Map<string, MexcFuturesTickerInfo> } | null = null;
+
+/**
+ * Stage 9.1 Global Liquidity Bridge (US/Render safe via data-api.binance.vision):
+ * Single cached 24h ticker call so Scout & Spot 1D never miss global blue-chips
+ * (ARB, ATOM, TIA, ONDO, AAVE, BONK, etc.) when MEXC Spot volume dips on quiet days.
+ */
+export async function getCachedBinanceGlobalVolumes24h(): Promise<Map<string, number>> {
+  const now = Date.now();
+  if (cachedBinanceGlobalVolumes) {
+    const ttl = cachedBinanceGlobalVolumes.ok ? GLOBAL_VOL_TTL_MS : BRIDGE_ERROR_BACKOFF_MS;
+    if (now - cachedBinanceGlobalVolumes.fetchedAt < ttl) {
+      return cachedBinanceGlobalVolumes.map;
+    }
+  }
+
+  const urls = [
+    "https://data-api.binance.vision/api/v3/ticker/24hr",
+    "https://api.binance.com/api/v3/ticker/24hr"
+  ];
+  for (const url of urls) {
+    try {
+      const res = await axios.get<Array<{ symbol?: string; quoteVolume?: string }>>(url, {
+        timeout: 10000,
+        httpsAgent: resilientHttpsAgent,
+        headers: { Accept: "application/json", "User-Agent": "CryptoQuant-Copilot/0.9" }
+      });
+      if (Array.isArray(res.data) && res.data.length > 0) {
+        const map = new Map<string, number>();
+        for (const item of res.data) {
+          const sym = String(item.symbol || "").toUpperCase();
+          const vol = Number(item.quoteVolume || 0);
+          if (sym.endsWith("USDT") && Number.isFinite(vol) && vol > 0) {
+            map.set(sym, vol);
+          }
+        }
+        cachedBinanceGlobalVolumes = { fetchedAt: now, ok: true, map };
+        return map;
+      }
+    } catch {
+      // Try next mirror
+    }
+  }
+
+  const fallbackMap = cachedBinanceGlobalVolumes?.map ?? new Map<string, number>();
+  cachedBinanceGlobalVolumes = { fetchedAt: now, ok: false, map: fallbackMap };
+  return fallbackMap;
+}
+
+/**
+ * Stage 9.1 MEXC Futures Bulk Snapshot (US/Render safe via contract.mexc.com):
+ * 1 lightweight call returns funding rates, open interest (holdVol), and 24h futures volume
+ * for all 1,100+ MEXC USDT perpetual contracts.
+ */
+export async function getCachedMexcFuturesMap(): Promise<Map<string, MexcFuturesTickerInfo>> {
+  const now = Date.now();
+  if (cachedMexcFutures) {
+    const ttl = cachedMexcFutures.ok ? FUTURES_TTL_MS : BRIDGE_ERROR_BACKOFF_MS;
+    if (now - cachedMexcFutures.fetchedAt < ttl) {
+      return cachedMexcFutures.map;
+    }
+  }
+
+  try {
+    const res = await axios.get<{
+      data?: Array<{
+        symbol?: string;
+        fundingRate?: number;
+        holdVol?: number;
+        amount24?: number;
+        lastPrice?: number;
+      }>;
+    }>("https://contract.mexc.com/api/v1/contract/ticker", {
+      timeout: 10000,
+      httpsAgent: resilientHttpsAgent,
+      headers: { Accept: "application/json", "User-Agent": "CryptoQuant-Copilot/0.9" }
+    });
+    const rows = Array.isArray(res.data?.data) ? res.data.data : [];
+    if (rows.length > 0) {
+      const map = new Map<string, MexcFuturesTickerInfo>();
+      for (const row of rows) {
+        const rawSym = String(row.symbol || "").toUpperCase();
+        if (!rawSym.endsWith("_USDT")) continue;
+        const sym = rawSym.replace("_", "");
+        const fundingRate = Number(row.fundingRate);
+        const holdVol = Number(row.holdVol || 0);
+        const amount24Usd = Number(row.amount24 || 0);
+        const lastPrice = Number(row.lastPrice || 0);
+        map.set(sym, {
+          symbol: sym,
+          fundingRate: Number.isFinite(fundingRate) ? fundingRate : 0,
+          holdVol: Number.isFinite(holdVol) ? holdVol : 0,
+          amount24Usd: Number.isFinite(amount24Usd) ? amount24Usd : 0,
+          lastPrice: Number.isFinite(lastPrice) ? lastPrice : 0
+        });
+      }
+      cachedMexcFutures = { fetchedAt: now, ok: true, map };
+      return map;
+    }
+  } catch {
+    // Graceful fallback
+  }
+
+  const fallbackMap = cachedMexcFutures?.map ?? new Map<string, MexcFuturesTickerInfo>();
+  cachedMexcFutures = { fetchedAt: now, ok: false, map: fallbackMap };
+  return fallbackMap;
+}
+
 export async function fetchMexcTicker24h(symbol: string): Promise<MexcTicker24h> {
   const item = await fetchWithMirrorFallback<Record<string, string>>(
     `/api/v3/ticker/24hr?symbol=${encodeURIComponent(symbol.toUpperCase().trim())}`,
