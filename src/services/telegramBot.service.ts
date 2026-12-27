@@ -64,6 +64,11 @@ import { triggerRwaScanNow } from "./rwaScheduler.service";
 import { analyzeSpot1dKlines, getLatestSpot1dSnapshot } from "./spot1d.service";
 import { triggerSpot1dScanNow } from "./spot1dScheduler.service";
 import { fetchNyMacroSnapshot, formatNyMacroTelegramCard } from "./nyMacro.service";
+import {
+  formatSmartFlowTelegramReport,
+  getLatestSmartFlowRadar,
+  runSmartFlowRadarScan
+} from "./smartMoneyFlow.service";
 
 const BRAND_MOTTO = "Tez foyda emas — doimiy xotirjam, aniq savdo";
 
@@ -90,19 +95,21 @@ function buildMainMenu(): InlineKeyboard {
     .text("🔍 Oxirgi Signallar", "menu_signals")
     .text("👁️ Kuzatuv (/watch)", "menu_watch")
     .row()
+    .text("💰 Pul Oqimi (/flow)", "menu_flow")
     .text("💎 1D Spot (/spot)", "menu_spot")
+    .row()
     .text("📈 Aksiyalar (/stocks)", "menu_stocks")
-    .row()
     .text("🗞️ Makro News (/news)", "menu_news")
+    .row()
     .text("🌐 Makro Bozor (/macro)", "menu_macro")
-    .row()
     .text("⚖️ Yo'nalish (/direction)", "menu_direction")
+    .row()
     .text("🔀 Rejim (/mode)", "menu_mode")
-    .row()
     .text("📄 PDF Hisobot", "menu_pdf")
-    .text("💎 Tariflar (Free/Pro/VIP)", "menu_plans")
     .row()
+    .text("💎 Tariflar (Free/Pro/VIP)", "menu_plans")
     .text("⚙️ Risk Profili", "menu_risk")
+    .row()
     .text("⚠️ Ogohlantirish", "menu_disclaimer");
 }
 
@@ -707,6 +714,36 @@ export function startTelegramBot(): void {
     bot.callbackQuery("menu_news", async (ctx) => {
       await ctx.answerCallbackQuery("Makro kalendar yuklanmoqda...");
       await sendNewsOverview(ctx);
+    });
+
+    const sendSmartFlowOverview = async (ctx: {
+      reply: (text: string, other?: Record<string, unknown>) => Promise<unknown>;
+    }) => {
+      try {
+        let snap = getLatestSmartFlowRadar();
+        if (!snap) {
+          await ctx.reply("💰 *Smart Money Flow Radar* (#TopCEXas / #CEXTrack / Hyperliquid OI) yuklanmoqda...", {
+            parse_mode: "Markdown"
+          });
+          snap = await runSmartFlowRadarScan();
+        }
+        await ctx.reply(formatSmartFlowTelegramReport(snap), {
+          parse_mode: "Markdown",
+          reply_markup: buildMainMenu()
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Smart Flow radar xatosi";
+        await ctx.reply(`❌ Pul oqimi hisoboti yuklanmadi: ${msg}`);
+      }
+    };
+
+    bot.command("flow", async (ctx) => {
+      await sendSmartFlowOverview(ctx);
+    });
+
+    bot.callbackQuery("menu_flow", async (ctx) => {
+      await ctx.answerCallbackQuery("Pul oqimi radari yuklanmoqda...");
+      await sendSmartFlowOverview(ctx);
     });
 
     bot.callbackQuery("menu_macro", async (ctx) => {
@@ -1534,6 +1571,7 @@ export function startTelegramBot(): void {
         { command: "buy", description: "Demoda sotib olish (/buy SOL 100)" },
         { command: "positions", description: "Ochiq demo savdolarim" },
         { command: "spot", description: "1D Spot Investor signallari" },
+        { command: "flow", description: "Smart Money Flow (#TopCEXas / #CEXTrack / OI)" },
         { command: "macro", description: "SPX / DXY / US10Y jonli makro tahlil" },
         { command: "news", description: "USD Macro News Shield (CPI/FOMC/NFP)" },
         { command: "summary", description: "24 soatlik signal hisoboti (AI)" },

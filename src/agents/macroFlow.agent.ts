@@ -12,6 +12,10 @@ import {
   getDualLeaderState,
   LeaderGroup
 } from "../services/btcEthBeta.service";
+import {
+  fetchSpotTakerFlowSnapshot,
+  getHyperliquidPerpsMap
+} from "../services/smartMoneyFlow.service";
 
 export type TrendRegime = "BULLISH" | "NEUTRAL" | "BEARISH";
 
@@ -54,7 +58,16 @@ export interface MacroFlowResult {
   fundingRatePct?: number | null;
   fundingRate?: { fundingRatePct?: number | null } | null;
   openInterestUsd?: number | null;
+  openInterestChange15mPct?: number | null;
+  openInterestChange30mPct?: number | null;
   openInterestChange1hPct?: number | null;
+  spotBuyPct15m?: number | null;
+  spotBuyPct1h?: number | null;
+  spotDelta12hUsd?: number | null;
+  spotDelta12hPctVol24?: number | null;
+  spotVol15mShare24hPct?: number | null;
+  spotFlowBadgeUz?: string | null;
+  isCexTrackAnomaly?: boolean;
   exchanges?: string[];
   macroScore: number;
   summary: string;
@@ -72,9 +85,17 @@ interface BtcMacroSnapshot {
   ts: number;
 }
 
+interface OiCacheEntry {
+  oiUsd: number | null;
+  change15mPct: number | null;
+  change30mPct: number | null;
+  change1hPct: number | null;
+  ts: number;
+}
+
 let cachedBtcMacro: BtcMacroSnapshot | null = null;
 const fundingCache = new Map<string, { ratePct: number | null; ts: number }>();
-const oiCache = new Map<string, { oiUsd: number | null; change1hPct: number | null; ts: number }>();
+const oiCache = new Map<string, OiCacheEntry>();
 const mexcHoldVolHistory = new Map<string, Array<{ ts: number; holdVol: number }>>();
 
 function calcEma(values: number[], period: number): number {
@@ -213,21 +234,37 @@ async function getFundingRatePct(symbol: string): Promise<number | null> {
 }
 
 /**
- * Stage 9.1: US/Render-Safe Futures Open Interest (OI) 1-hour delta
- * Priority: OKX public OI history -> Binance Futures -> Bybit -> MEXC Futures rolling holdVol.
+ * Stage 9.1/9.3: US/Render-Safe Futures Open Interest (OI) 15m, 30m, & 1-hour deltas (#OIAlerts)
+ * Priority: OKX public 15m OI history -> Hyperliquid batch OI -> Binance Futures -> Bybit -> MEXC rolling holdVol.
  */
 export async function getOpenInterestSnapshot(
   symbol: string
-): Promise<{ oiUsd: number | null; change1hPct: number | null }> {
+): Promise<{
+  oiUsd: number | null;
+  change15mPct: number | null;
+  change30mPct: number | null;
+  change1hPct: number | null;
+}> {
   const sym = symbol.toUpperCase().trim();
   const base = sym.endsWith("USDT") ? sym.slice(0, -4) : sym;
   const now = Date.now();
   const hit = oiCache.get(sym);
   if (hit && now - hit.ts < 5 * 60 * 1000) {
-    return { oiUsd: hit.oiUsd, change1hPct: hit.change1hPct };
+    return {
+      oiUsd: hit.oiUsd,
+      change15mPct: hit.change15mPct,
+      change30mPct: hit.change30mPct,
+      change1hPct: hit.change1hPct
+    };
   }
 
+  const pctDiff = (cur: number, prev: number): number | null =>
+    Number.isFinite(cur) && cur > 0 && Number.isFinite(prev) && prev > 0
+      ? Number((((cur - prev) / prev) * 100).toFixed(2))
+      : null;
+
   // 1. OKX Public 15m Open Interest History (US/Render safe, newest-first: [ts, oiContracts, oiCcy, oiUsd])
+  // Single call yields 15m (rows[1]), 30m (rows[2]), and 1h (rows[4]) OI deltas!
   try {
     const res = await axios.get<{ code?: string; data?: Array<[string, string, string, string]> }>(
       `https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(base)}-USDT-SWAP&period=15m&limit=5`,
@@ -236,19 +273,55 @@ export async function getOpenInterestSnapshot(
     const rows = res.data?.code === "0" && Array.isArray(res.data.data) ? res.data.data : [];
     if (rows.length >= 2) {
       const latest = Number(rows[0]?.[3] || 0);
+      const prev15 = Number(rows[1]?.[3] || 0);
+      const prev30 = Number(rows[Math.min(2, rows.length - 1)]?.[3] || 0);
       const oldest = Number(rows[rows.length - 1]?.[3] || 0);
-      if (Number.isFinite(oldest) && oldest > 0 && Number.isFinite(latest) && latest > 0) {
-        const change1hPct = Number((((latest - oldest) / oldest) * 100).toFixed(2));
-        const oiUsd = Math.round(latest);
-        oiCache.set(sym, { oiUsd, change1hPct, ts: now });
-        return { oiUsd, change1hPct };
+      if (Number.isFinite(latest) && latest > 0) {
+        const entry: OiCacheEntry = {
+          oiUsd: Math.round(latest),
+          change15mPct: pctDiff(latest, prev15),
+          change30mPct: rows.length >= 3 ? pctDiff(latest, prev30) : pctDiff(latest, prev15),
+          change1hPct: pctDiff(latest, oldest),
+          ts: now
+        };
+        oiCache.set(sym, entry);
+        return {
+          oiUsd: entry.oiUsd,
+          change15mPct: entry.change15mPct,
+          change30mPct: entry.change30mPct,
+          change1hPct: entry.change1hPct
+        };
       }
     }
   } catch {
     // Fallback below
   }
 
-  // 2. Binance Futures public openInterestHist
+  // 2. Hyperliquid Batch Perpetuals OI (US/Render safe, 0 extra per-coin API calls!)
+  try {
+    const hlMap = await getHyperliquidPerpsMap(false);
+    const hl = hlMap.get(sym);
+    if (hl && hl.oiUsd > 0) {
+      const entry: OiCacheEntry = {
+        oiUsd: hl.oiUsd,
+        change15mPct: hl.oiChange15mPct,
+        change30mPct: hl.oiChange30mPct,
+        change1hPct: hl.oiChange30mPct ?? hl.oiChange15mPct,
+        ts: now
+      };
+      oiCache.set(sym, entry);
+      return {
+        oiUsd: entry.oiUsd,
+        change15mPct: entry.change15mPct,
+        change30mPct: entry.change30mPct,
+        change1hPct: entry.change1hPct
+      };
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 3. Binance Futures public openInterestHist (oldest-first)
   try {
     const res = await axios.get<
       Array<{ sumOpenInterest?: string; sumOpenInterestValue?: string; timestamp?: number }>
@@ -260,18 +333,30 @@ export async function getOpenInterestSnapshot(
     if (rows.length >= 2) {
       const oldest = Number(rows[0]?.sumOpenInterestValue || 0);
       const latest = Number(rows[rows.length - 1]?.sumOpenInterestValue || 0);
-      if (Number.isFinite(oldest) && oldest > 0 && Number.isFinite(latest) && latest > 0) {
-        const change1hPct = Number((((latest - oldest) / oldest) * 100).toFixed(2));
-        const oiUsd = Math.round(latest);
-        oiCache.set(sym, { oiUsd, change1hPct, ts: now });
-        return { oiUsd, change1hPct };
+      const prev15 = Number(rows[rows.length - 2]?.sumOpenInterestValue || 0);
+      const prev30 = Number(rows[Math.max(0, rows.length - 3)]?.sumOpenInterestValue || 0);
+      if (Number.isFinite(latest) && latest > 0) {
+        const entry: OiCacheEntry = {
+          oiUsd: Math.round(latest),
+          change15mPct: pctDiff(latest, prev15),
+          change30mPct: pctDiff(latest, prev30),
+          change1hPct: pctDiff(latest, oldest),
+          ts: now
+        };
+        oiCache.set(sym, entry);
+        return {
+          oiUsd: entry.oiUsd,
+          change15mPct: entry.change15mPct,
+          change30mPct: entry.change30mPct,
+          change1hPct: entry.change1hPct
+        };
       }
     }
   } catch {
     // Fallback below
   }
 
-  // 3. Bybit v5 Linear public open-interest fallback
+  // 4. Bybit v5 Linear public open-interest fallback
   try {
     const res = await axios.get<{
       result?: { list?: Array<{ openInterest?: string; timestamp?: string }> };
@@ -282,19 +367,31 @@ export async function getOpenInterestSnapshot(
     const rows = res.data?.result?.list ?? [];
     if (rows.length >= 2) {
       const latest = Number(rows[0]?.openInterest || 0);
+      const prev15 = Number(rows[1]?.openInterest || 0);
+      const prev30 = Number(rows[Math.min(2, rows.length - 1)]?.openInterest || 0);
       const oldest = Number(rows[rows.length - 1]?.openInterest || 0);
-      if (Number.isFinite(oldest) && oldest > 0 && Number.isFinite(latest) && latest > 0) {
-        const change1hPct = Number((((latest - oldest) / oldest) * 100).toFixed(2));
-        const oiUsd = Math.round(latest);
-        oiCache.set(sym, { oiUsd, change1hPct, ts: now });
-        return { oiUsd, change1hPct };
+      if (Number.isFinite(latest) && latest > 0) {
+        const entry: OiCacheEntry = {
+          oiUsd: Math.round(latest),
+          change15mPct: pctDiff(latest, prev15),
+          change30mPct: pctDiff(latest, prev30),
+          change1hPct: pctDiff(latest, oldest),
+          ts: now
+        };
+        oiCache.set(sym, entry);
+        return {
+          oiUsd: entry.oiUsd,
+          change15mPct: entry.change15mPct,
+          change30mPct: entry.change30mPct,
+          change1hPct: entry.change1hPct
+        };
       }
     }
   } catch {
     // Fallback below
   }
 
-  // 4. MEXC Futures rolling holdVol tracker (works for MEXC-exclusive futures coins)
+  // 5. MEXC Futures rolling holdVol tracker (works for MEXC-exclusive futures coins)
   try {
     const futMap = await getCachedMexcFuturesMap();
     const fut = futMap.get(sym);
@@ -306,21 +403,27 @@ export async function getOpenInterestSnapshot(
         const firstKey = mexcHoldVolHistory.keys().next().value;
         if (firstKey) mexcHoldVolHistory.delete(firstKey);
       }
-      const anchor = hist.find((x) => now - x.ts >= 30 * 60 * 1000);
-      const change1hPct =
-        anchor && anchor.holdVol > 0
-          ? Number((((fut.holdVol - anchor.holdVol) / anchor.holdVol) * 100).toFixed(2))
-          : null;
+      const anchor15 = hist.find((x) => now - x.ts >= 12 * 60 * 1000 && now - x.ts <= 22 * 60 * 1000);
+      const anchor30 = hist.find((x) => now - x.ts >= 25 * 60 * 1000);
+      const change15mPct = anchor15 ? pctDiff(fut.holdVol, anchor15.holdVol) : null;
+      const change30mPct = anchor30 ? pctDiff(fut.holdVol, anchor30.holdVol) : null;
       const oiUsd = fut.lastPrice > 0 ? Math.round(fut.holdVol * fut.lastPrice) : null;
-      oiCache.set(sym, { oiUsd, change1hPct, ts: now });
-      return { oiUsd, change1hPct };
+      const entry: OiCacheEntry = {
+        oiUsd,
+        change15mPct,
+        change30mPct,
+        change1hPct: change30mPct,
+        ts: now
+      };
+      oiCache.set(sym, entry);
+      return { oiUsd, change15mPct, change30mPct, change1hPct: change30mPct };
     }
   } catch {
     // Graceful degradation
   }
 
-  oiCache.set(sym, { oiUsd: null, change1hPct: null, ts: now });
-  return { oiUsd: null, change1hPct: null };
+  oiCache.set(sym, { oiUsd: null, change15mPct: null, change30mPct: null, change1hPct: null, ts: now });
+  return { oiUsd: null, change15mPct: null, change30mPct: null, change1hPct: null };
 }
 
 export async function getBtcMacroState(): Promise<BtcMacroSnapshot> {
@@ -371,17 +474,27 @@ export async function getBtcMacroState(): Promise<BtcMacroSnapshot> {
 
 export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult> {
   const started = Date.now();
-  const [book, binanceBook, btcMacro, trend1hInfo, trend4hInfo, fundingRatePct, oiSnap, dualLeader] =
-    await Promise.all([
-      fetchMexcOrderBook(symbol, 20).catch(() => null),
-      fetchBinanceOrderBookDepth(symbol),
-      getBtcMacroState(),
-      detectTimeframeTrend(symbol, "1h"),
-      detectTimeframeTrend(symbol, "4h"),
-      getFundingRatePct(symbol),
-      getOpenInterestSnapshot(symbol),
-      getDualLeaderState().catch(() => null)
-    ]);
+  const [
+    book,
+    binanceBook,
+    btcMacro,
+    trend1hInfo,
+    trend4hInfo,
+    fundingRatePct,
+    oiSnap,
+    dualLeader,
+    spotFlow
+  ] = await Promise.all([
+    fetchMexcOrderBook(symbol, 20).catch(() => null),
+    fetchBinanceOrderBookDepth(symbol),
+    getBtcMacroState(),
+    detectTimeframeTrend(symbol, "1h"),
+    detectTimeframeTrend(symbol, "4h"),
+    getFundingRatePct(symbol),
+    getOpenInterestSnapshot(symbol),
+    getDualLeaderState().catch(() => null),
+    fetchSpotTakerFlowSnapshot(symbol).catch(() => null)
+  ]);
 
   const affinity = classifyCoinLeaderAffinity(symbol, getCachedScoutKlines15m(symbol), dualLeader);
   const ethSnap = dualLeader?.eth ?? null;
@@ -450,6 +563,8 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
 
   if (above4hEma50) macroScore += 4;
   if (typeof oiSnap.change1hPct === "number" && oiSnap.change1hPct >= 1.5) macroScore += 3;
+  if (typeof oiSnap.change15mPct === "number" && oiSnap.change15mPct >= 2.0) macroScore += 3;
+  if (spotFlow && spotFlow.spotBuyPct15m >= 54 && spotFlow.spotDelta12hPctVol24 >= 0) macroScore += 3;
 
   macroScore = Math.max(0, Math.min(100, Math.round(macroScore)));
 
@@ -467,14 +582,19 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
   }
 
   const oiTag =
-    typeof oiSnap.change1hPct === "number"
-      ? `, OI 1s: ${oiSnap.change1hPct >= 0 ? "+" : ""}${oiSnap.change1hPct}%`
-      : "";
+    typeof oiSnap.change15mPct === "number"
+      ? `, OI 15m/1s: ${oiSnap.change15mPct >= 0 ? "+" : ""}${oiSnap.change15mPct}%/${oiSnap.change1hPct !== null ? `${oiSnap.change1hPct >= 0 ? "+" : ""}${oiSnap.change1hPct}%` : "—"}`
+      : typeof oiSnap.change1hPct === "number"
+        ? `, OI 1s: ${oiSnap.change1hPct >= 0 ? "+" : ""}${oiSnap.change1hPct}%`
+        : "";
+  const spotTag = spotFlow
+    ? `, Spot 15m: ${spotFlow.spotBuyPct15m}% (12s ${spotFlow.spotDelta12hPctVol24 >= 0 ? "+" : ""}${spotFlow.spotDelta12hPctVol24}%)`
+    : "";
   const ethTag =
     ethSnap && affinity.group === "ETH_BETA"
       ? `, ETH 1s: ${ethSnap.change1hPct >= 0 ? "+" : ""}${ethSnap.change1hPct}%`
       : "";
-  const summary = `BTC 1s: ${btcChange1hPct >= 0 ? "+" : ""}${btcChange1hPct}% (${btcMacro.trend1h}/${btcMacro.trend4h})${ethTag}, 1H/4H: ${trend1h}/${trend4h}, Bid/Ask: ${bidAskRatio}x (${exchanges.join("+")}), Spread: ${spreadPct}%${oiTag}`;
+  const summary = `BTC 1s: ${btcChange1hPct >= 0 ? "+" : ""}${btcChange1hPct}% (${btcMacro.trend1h}/${btcMacro.trend4h})${ethTag}, 1H/4H: ${trend1h}/${trend4h}, Bid/Ask: ${bidAskRatio}x (${exchanges.join("+")}), Spread: ${spreadPct}%${oiTag}${spotTag}`;
 
   return {
     symbol,
@@ -514,7 +634,16 @@ export async function runMacroFlowAgent(symbol: string): Promise<MacroFlowResult
     trend4h,
     fundingRatePct,
     openInterestUsd: oiSnap.oiUsd,
+    openInterestChange15mPct: oiSnap.change15mPct,
+    openInterestChange30mPct: oiSnap.change30mPct,
     openInterestChange1hPct: oiSnap.change1hPct,
+    spotBuyPct15m: spotFlow?.spotBuyPct15m ?? null,
+    spotBuyPct1h: spotFlow?.spotBuyPct1h ?? null,
+    spotDelta12hUsd: spotFlow?.spotDelta12hUsd ?? null,
+    spotDelta12hPctVol24: spotFlow?.spotDelta12hPctVol24 ?? null,
+    spotVol15mShare24hPct: spotFlow?.vol15mShare24hPct ?? null,
+    spotFlowBadgeUz: spotFlow?.spotFlowBadgeUz ?? null,
+    isCexTrackAnomaly: spotFlow?.isCexTrackAnomaly ?? false,
     exchanges,
     macroScore,
     summary,

@@ -494,11 +494,11 @@ async function main() {
 
     const dashRes = await fetch(`${baseUrl}/`);
     const dashHtml = await dashRes.text();
-    if (!dashHtml.includes("PRO 9.2")) {
-      throw new Error("Dashboard HTML missing PRO 9.2 badge");
+    if (!/PRO 9\.[2-9]/.test(dashHtml)) {
+      throw new Error("Dashboard HTML missing PRO 9.2+ badge");
     }
     console.log(
-      `[PASS] 6. HTTP Endpoints verified (/health stage9_2=${healthJson.stage9_2}, /api/leaders/beta OK, /api/ma200/latest OK, Dashboard PRO 9.2 OK)`
+      `[PASS] 6. HTTP Endpoints verified (/health stage9_2=${healthJson.stage9_2}, /api/leaders/beta OK, /api/ma200/latest OK, Dashboard PRO 9.2+ OK)`
     );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

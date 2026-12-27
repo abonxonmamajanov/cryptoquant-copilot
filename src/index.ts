@@ -98,6 +98,17 @@ import {
   getLatestDualLeaderState
 } from "./services/btcEthBeta.service";
 import {
+  getLatestSmartFlowRadar,
+  getSmartFlowSchedulerStats,
+  runSmartFlowRadarScan,
+  startSmartFlowRadarScheduler,
+  stopSmartFlowRadarScheduler
+} from "./services/smartMoneyFlow.service";
+import {
+  getExchangeCautionSummary,
+  refreshExchangeCautionRegistry
+} from "./services/exchangeCaution.service";
+import {
   fetchNyMacroSnapshot,
   getLatestNyMacroSnapshot,
   isNyMacroEnabled,
@@ -175,6 +186,7 @@ app.get("/health", (_req, res) => {
     stage9_0: "stage-9.0-precision-spot1d-macro-intel",
     stage9_1: "stage-9.1-allweather-dual-precision-funnel",
     stage9_2: "stage-9.2-ma200-retest-btc-eth-beta",
+    stage9_3: "stage-9.3-smart-money-flow-caution-shield",
     strategyProfile: env.LIVE_STRATEGY_PROFILE,
     status: "ok",
     coinWatchCount: listWatchedCoins().length,
@@ -192,6 +204,8 @@ app.get("/health", (_req, res) => {
     unifiedCircuitBreaker,
     spot1dModule: getSpot1dSchedulerStats(),
     ma200Module: getMa200SchedulerStats(),
+    smartFlowModule: getSmartFlowSchedulerStats(),
+    cautionShield: getExchangeCautionSummary(),
     dualLeader: dualLeader
       ? {
           fetchedAt: dualLeader.fetchedAt,
@@ -352,6 +366,35 @@ app.get("/api/leaders/beta", async (req, res) => {
     });
   } catch {
     res.status(500).json({ ok: false, error: "BTC/ETH lider holatini olishda xatolik." });
+  }
+});
+
+app.get("/api/flow/radar", async (req, res) => {
+  try {
+    let snapshot = getLatestSmartFlowRadar();
+    if (String(req.query.refresh || "") === "1" || !snapshot) {
+      snapshot = await runSmartFlowRadarScan();
+    }
+    res.status(200).json({
+      ok: true,
+      scheduler: getSmartFlowSchedulerStats(),
+      snapshot
+    });
+  } catch {
+    res.status(500).json({ ok: false, error: "Smart Money Flow radarini yuklashda xatolik." });
+  }
+});
+
+app.get("/api/caution/list", async (req, res) => {
+  try {
+    const forceRefresh = String(req.query.refresh || "") === "1";
+    await refreshExchangeCautionRegistry(forceRefresh);
+    res.status(200).json({
+      ok: true,
+      cautionShield: getExchangeCautionSummary()
+    });
+  } catch {
+    res.status(500).json({ ok: false, error: "Birja Caution/Delisting ro'yxatini yuklashda xatolik." });
   }
 });
 
@@ -793,9 +836,11 @@ app.use(safeErrorHandler);
 if (require.main === module) {
   const server = app.listen(env.PORT, () => {
     console.log(
-      `[CryptoQuant-Copilot] Stage 9.2 (Dual Precision + 4H MA200/EMA200 Retest + BTC/ETH Beta Leader + 1D Spot Pro + Makro AI) running on port ${env.PORT}`
+      `[CryptoQuant-Copilot] Stage 9.3 (Dual Precision + 4H MA200/EMA200 + Smart Money Flow + Caution Shield + 1D Spot Pro) running on port ${env.PORT}`
     );
     void hydrateAllStateFromDb().finally(() => {
+      void refreshExchangeCautionRegistry().catch(() => {});
+      startSmartFlowRadarScheduler();
       startMacroNewsCalendarScheduler();
       startMacroNewsBriefScheduler();
       startScoutScheduler(60_000);
@@ -814,6 +859,7 @@ if (require.main === module) {
     shuttingDown = true;
     console.log(`[CryptoQuant-Copilot] Received ${signal}, shutting down cleanly...`);
 
+    stopSmartFlowRadarScheduler();
     stopScoutScheduler();
     stopSpot1dScheduler();
     stopMa200RetestScheduler();

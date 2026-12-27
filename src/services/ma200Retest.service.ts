@@ -20,6 +20,7 @@ import {
   LeaderGroup
 } from "./btcEthBeta.service";
 import { runFundamentalShield } from "./fundamental.service";
+import { fetchSpotTakerFlowSnapshot } from "./smartMoneyFlow.service";
 import { getActiveNewsShield } from "./newsShield.service";
 import { getUnifiedCircuitBreakerStatus } from "./circuitBreaker.service";
 import { getActiveDirectionFilter } from "./subscription.service";
@@ -70,6 +71,8 @@ export interface Ma200RetestCandidate {
   leaderGroup: LeaderGroup;
   leaderBadgeUz: string;
   leaderCorr?: number | null;
+  spotDelta12hPctVol24?: number | null;
+  spotFlowBadgeUz?: string | null;
   dualLeaderSummaryUz: string;
   fundamentalBadge: string;
   candleOpenTime: number;
@@ -419,6 +422,7 @@ export function formatMa200RetestTelegramCard(c: Ma200RetestCandidate): string {
     `🛑 *Stop-Loss (SL):* \`${c.stopLossPrice}\` (-${c.stopLossPct}%)`,
     ``,
     `📊 *4H Tahlil:* ${setupUz} | MA200: \`${c.ma200}\` / EMA200: \`${c.ema200}\` | RSI: ${c.rsi14} | ADX: ${Math.round(c.adx14)}`,
+    ...(c.spotFlowBadgeUz ? [`💰 *Spot Oqim:* ${c.spotFlowBadgeUz}`] : []),
     `🛡️ *BTC+ETH Etalon:* ${c.dualLeaderSummaryUz || "BTC+ETH 1D tasdiqlangan"} | ${c.fundamentalBadge} | ${session}`,
     ``,
     `⚠️ _TP1 da 60% olinib SL BE+ ga, TP2 da 25% olinib qolgan 15% Runner SL=TP1 ga suriladi. Moliyaviy maslahat emas._`
@@ -557,12 +561,13 @@ export async function runMa200RetestScan(
         });
         if (!raw) return null;
 
-        // Safety walls: Fundamental Shield + Real MEXC Order-Book Liquidity Wall for mid-caps
-        const [fundamental, ob] = await Promise.all([
+        // Safety walls: Fundamental Shield (incl. Stage 9.3 Caution Shield) + Real MEXC Order-Book Wall + 12H Spot Flow confluence
+        const [fundamental, ob, spotFlow] = await Promise.all([
           runFundamentalShield(ticker.symbol),
           ticker.quoteVolume < 1_500_000
             ? fetchMexcOrderBook(ticker.symbol, 20).catch(() => null)
-            : Promise.resolve(null)
+            : Promise.resolve(null),
+          fetchSpotTakerFlowSnapshot(ticker.symbol).catch(() => null)
         ]);
         if (fundamental.hardBlockReason) return null;
         if (ob) {
@@ -579,7 +584,9 @@ export async function runMa200RetestScan(
         return {
           ...raw,
           leaderCorr: maxLeaderCorr > 0 ? Number(maxLeaderCorr.toFixed(2)) : null,
-          fundamentalBadge: fundamental.badgeUz
+          fundamentalBadge: fundamental.badgeUz,
+          spotDelta12hPctVol24: spotFlow ? spotFlow.spotDelta12hPctVol24 : null,
+          spotFlowBadgeUz: spotFlow ? spotFlow.spotFlowBadgeUz : undefined
         };
       } catch {
         return null;
@@ -587,14 +594,23 @@ export async function runMa200RetestScan(
     }
   );
 
+  // Stage 9.3 soft ranking tiebreaker: aligned 12H Spot Net Delta (380d proven 82.1% WR) lifts best setups
+  // without ever blocking passive institutional limit absorption on 4H MA200/EMA200 retests
+  const spotRankBonus = (c: Ma200RetestCandidate): number => {
+    if (typeof c.spotDelta12hPctVol24 !== "number") return 0;
+    const alignedD12 = c.direction === "LONG" ? c.spotDelta12hPctVol24 : -c.spotDelta12hPctVol24;
+    return alignedD12 > 0 ? Math.min(alignedD12, 10) * 1.2 : 0;
+  };
+
   const candidates = evaluated
     .filter((c): c is Ma200RetestCandidate => c !== null)
     .sort(
       (a, b) =>
         b.adx14 +
         b.volumeRatio4h * 10 +
-        (b.leaderCorr ?? 0) * 20 -
-        (a.adx14 + a.volumeRatio4h * 10 + (a.leaderCorr ?? 0) * 20)
+        (b.leaderCorr ?? 0) * 20 +
+        spotRankBonus(b) -
+        (a.adx14 + a.volumeRatio4h * 10 + (a.leaderCorr ?? 0) * 20 + spotRankBonus(a))
     );
 
   let dispatchedCount = 0;

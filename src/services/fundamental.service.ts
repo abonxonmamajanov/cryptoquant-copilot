@@ -1,6 +1,7 @@
 import axios from "axios";
 import { env } from "../config/env";
 import { resilientHttpsAgent } from "./marketHealth.service";
+import { checkExchangeCaution, ExchangeCautionCheck } from "./exchangeCaution.service";
 
 export interface FearGreedData {
   value: number; // 0-100
@@ -12,6 +13,8 @@ export interface FundamentalReport {
   symbol: string;
   mexcTradingAllowed: boolean;
   isStRisk: boolean;
+  isCautionRisk?: boolean;
+  exchangeCaution?: ExchangeCautionCheck;
   marketCapUsd: number | null;
   fdvToMcapRatio: number | null;
   fearGreed: FearGreedData | null;
@@ -132,10 +135,11 @@ export async function runFundamentalShield(rawSymbol: string): Promise<Fundament
   const symbol = rawSymbol.toUpperCase().trim();
   const base = symbol.endsWith("USDT") ? symbol.slice(0, -4) : symbol;
 
-  const [fng, mexcInfo, cg] = await Promise.all([
+  const [fng, mexcInfo, cg, exchangeCaution] = await Promise.all([
     fetchFearAndGreed(),
     getMexcSymbolStatus(symbol),
-    getCoinGeckoFundamentals24h(base)
+    getCoinGeckoFundamentals24h(base),
+    checkExchangeCaution(symbol).catch(() => null)
   ]);
 
   let hardBlockReason: string | null = null;
@@ -144,11 +148,17 @@ export async function runFundamentalShield(rawSymbol: string): Promise<Fundament
 
   const mexcTradingAllowed = mexcInfo ? mexcInfo.isSpot && mexcInfo.status === "1" : true;
   const isStRisk = mexcInfo ? mexcInfo.isSt : false;
+  const isCautionRisk = Boolean(
+    exchangeCaution && (exchangeCaution.isDelisting || exchangeCaution.isMonitoringOrCaution)
+  );
 
   if (!mexcTradingAllowed || isStRisk) {
     hardBlockReason = isStRisk
       ? "MEXC ST (Delisting riski) belgisi aniqlandi"
       : "MEXC Spot savdosi vaqtincha yopiq";
+    score = 0;
+  } else if (exchangeCaution && exchangeCaution.severity === "HARD_BLOCK" && exchangeCaution.reasonUz) {
+    hardBlockReason = exchangeCaution.reasonUz;
     score = 0;
   }
 
@@ -176,6 +186,8 @@ export async function runFundamentalShield(rawSymbol: string): Promise<Fundament
     symbol,
     mexcTradingAllowed,
     isStRisk,
+    isCautionRisk,
+    exchangeCaution: exchangeCaution ?? undefined,
     marketCapUsd: cg.mcap,
     fdvToMcapRatio: cg.fdvRatio,
     fearGreed: fng,
